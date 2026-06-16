@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+:root {
+  --kapruka-purple: #402970;
+  --kapruka-purple-deep: #2d1d50;
+  --kapruka-purple-soft: #f7f5fa;
+  --kapruka-gold: #f8da08;
+  --kapruka-ink: #1c1c1c;
+  --kapruka-ink-soft: #5f5f5f;
+  --kapruka-line: #e3e1ea;
+  --kapruka-success: #1a8a3d;
+  --surface-glass: rgba(255, 255, 255, 0.72);
+  --gradient-hero: linear-gradient(135deg, #2d1d50 0%, #402970 50%, #5a3d8a 100%);
+}
+
+@theme inline {
+  --color-kapruka-purple: var(--kapruka-purple);
+  --color-kapruka-purple-deep: var(--kapruka-purple-deep);
+  --color-kapruka-purple-soft: var(--kapruka-purple-soft);
+  --color-kapruka-gold: var(--kapruka-gold);
+  --color-kapruka-ink: var(--kapruka-ink);
+  --color-kapruka-ink-soft: var(--kapruka-ink-soft);
+  --color-kapruka-line: var(--kapruka-line);
+  --color-kapruka-success: var(--kapruka-success);
+  --color-surface-glass: var(--surface-glass);
+  --font-sans: var(--font-dm-sans);
+}
+
+body {
+  background: var(--kapruka-purple-soft);
+  color: var(--kapruka-ink);
+  font-family: var(--font-dm-sans), system-ui, sans-serif;
+}
+
+.bg-gradient-hero {
+  background: var(--gradient-hero);
+}
+
+.shadow-soft {
+  box-shadow: 0 4px 24px rgba(64, 41, 112, 0.08);
+}
