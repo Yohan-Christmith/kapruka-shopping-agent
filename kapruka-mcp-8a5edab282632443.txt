@@ -1,0 +1,5320 @@
+Directory structure:
+└── kapruka-mcp/
+    ├── README.md
+    ├── cli.py
+    ├── pyproject.toml
+    ├── server.json
+    ├── .env.example
+    ├── deploy/
+    │   ├── README.md
+    │   ├── Caddyfile.snippet
+    │   ├── kapruka-mcp.service
+    │   └── sync-to-prod.sh
+    ├── docs/
+    │   ├── api-enhancements-v2.md
+    │   ├── checkout-api-brief.md
+    │   └── eagle-dash-handover.md
+    ├── scripts/
+    │   ├── explore_api.py
+    │   ├── publish-registry.sh
+    │   ├── setup_activity_table.py
+    │   └── smoke_test.py
+    ├── src/
+    │   ├── __init__.py
+    │   ├── activity_log.py
+    │   ├── cache.py
+    │   ├── middleware.py
+    │   ├── order_rate_limit.py
+    │   ├── server.py
+    │   ├── well_known.py
+    │   ├── api/
+    │   │   ├── __init__.py
+    │   │   └── client.py
+    │   ├── config/
+    │   │   ├── __init__.py
+    │   │   └── settings.py
+    │   ├── static/
+    │   │   └── index.html
+    │   └── tools/
+    │       ├── __init__.py
+    │       ├── categories.py
+    │       ├── delivery.py
+    │       ├── orders.py
+    │       └── products.py
+    └── tests/
+        ├── __init__.py
+        └── test_client.py
+
+================================================
+FILE: README.md
+================================================
+# Kapruka MCP Server
+
+Python MCP server that wraps the Kapruka.com REST API and exposes it as tools for LLMs and third-party MCP clients.
+
+## Setup
+
+```bash
+# 1. Create and activate a virtual environment
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+
+# 2. Install dependencies
+pip install -e ".[dev]"
+
+# 3. Configure environment
+cp .env.example .env
+# Edit .env with your Kapruka API URL and key
+```
+
+## Running
+
+```bash
+# Start the MCP server (streamable HTTP, default port 8000)
+python cli.py server
+
+# Start with stdio transport (for use with MCP Inspector)
+python cli.py server --stdio
+
+# Health-check the Kapruka REST API
+python cli.py ping
+
+# List registered MCP tools
+python cli.py tools
+```
+
+## Testing with MCP Inspector
+
+```bash
+npx @modelcontextprotocol/inspector python cli.py server --stdio
+```
+
+## Project Structure
+
+```
+src/
+  server.py        # FastMCP server entry point
+  tools/           # One module per tool group (products, orders, …)
+  api/
+    client.py      # Async httpx client + error handling
+  config/
+    settings.py    # Env-based configuration
+tests/             # pytest test suite
+cli.py             # Developer CLI
+```
+
+## Running Tests
+
+```bash
+pytest
+```
+
+
+
+================================================
+FILE: cli.py
+================================================
+#!/usr/bin/env python3
+"""
+Kapruka MCP CLI — local testing and development tool.
+
+Usage:
+    python cli.py server          # Start the MCP server (HTTP + middleware)
+    python cli.py server --stdio  # Start with stdio transport (for MCP Inspector)
+    python cli.py ping            # Health-check the upstream Kapruka REST API
+    python cli.py tools           # List all registered MCP tools
+"""
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def cmd_server(args: argparse.Namespace) -> None:
+    if args.stdio:
+        from src.server import mcp
+
+        print("[cli] Starting MCP server with stdio transport …", file=sys.stderr)
+        mcp.run(transport="stdio")
+        return
+
+    from src.server import main as run_http
+
+    run_http()
+
+
+async def _ping() -> None:
+    import httpx
+
+    from src.config.settings import settings
+
+    url = f"{settings.api_base_url.rstrip('/')}/health"
+    print(f"[ping] GET {url}")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.get(url)
+        print(f"[ping] HTTP {r.status_code}")
+        try:
+            print(json.dumps(r.json(), indent=2))
+        except Exception:
+            print(r.text[:500])
+
+
+def cmd_ping(_args: argparse.Namespace) -> None:
+    asyncio.run(_ping())
+
+
+def cmd_tools(_args: argparse.Namespace) -> None:
+    from src.server import mcp  # noqa: F401 — imports register tools
+
+    tool_map = mcp._tool_manager._tools if hasattr(mcp, "_tool_manager") else {}
+    if not tool_map:
+        print("No tools registered yet.")
+        return
+    print(f"Registered tools ({len(tool_map)}):\n")
+    for name, tool in tool_map.items():
+        print(f"  • {name}")
+        desc = getattr(tool, "description", None) or ""
+        first_line = desc.split("\n")[0].strip()
+        if first_line:
+            print(f"    {first_line}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kapruka-cli",
+        description="Kapruka MCP development CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_server = sub.add_parser("server", help="Start the MCP server")
+    p_server.add_argument(
+        "--stdio", action="store_true", help="Use stdio transport (for MCP Inspector)"
+    )
+    p_server.set_defaults(func=cmd_server)
+
+    p_ping = sub.add_parser("ping", help="Health-check the Kapruka REST API")
+    p_ping.set_defaults(func=cmd_ping)
+
+    p_tools = sub.add_parser("tools", help="List all registered MCP tools")
+    p_tools.set_defaults(func=cmd_tools)
+
+    return parser
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+================================================
+FILE: pyproject.toml
+================================================
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kapruka-mcp"
+version = "0.1.5"
+description = "MCP server for Kapruka.com — Sri Lanka's largest e-commerce platform"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp[cli]>=1.0.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "uvicorn[standard]>=0.30.0",
+    "starlette>=0.37.0",
+    "asyncpg>=0.29.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-httpx>=0.30.0",
+]
+
+[project.scripts]
+kapruka-mcp = "src.server:main"
+kapruka-cli = "cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+
+
+================================================
+FILE: server.json
+================================================
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "com.kapruka/kapruka-mcp",
+  "description": "Free public MCP server for Kapruka.com — Sri Lanka's largest e-commerce platform.",
+  "version": "0.1.5",
+  "title": "Kapruka MCP",
+  "websiteUrl": "https://mcp.kapruka.com/",
+  "repository": {
+    "url": "https://github.com/kapruka/mcp",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.kapruka.com/mcp"
+    }
+  ]
+}
+
+
+
+================================================
+FILE: .env.example
+================================================
+# ── Upstream Kapruka REST API ────────────────────────────────────────────────
+KAPRUKA_API_BASE_URL=https://www.kapruka.com
+KAPRUKA_API_KEY=your-internal-kapruka-api-key
+
+# ── MCP server bind ──────────────────────────────────────────────────────────
+# In production, bind to 127.0.0.1 and let Caddy front it on mcp.kapruka.com.
+MCP_HOST=127.0.0.1
+MCP_PORT=3200
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+LOG_LEVEL=INFO
+
+# ── HTTP defaults ────────────────────────────────────────────────────────────
+REQUEST_TIMEOUT=30
+
+# ── Free public tier rate limit (per client IP, fixed 60s window) ────────────
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_PER_MINUTE=60
+
+# Comma-separated IPs we trust to set X-Real-IP / X-Forwarded-For.
+# Leave default for Caddy on the same host. Add Cloudflare ranges if
+# you ever put CF in front.
+TRUSTED_PROXIES=127.0.0.1,::1
+
+# ── MCP DNS-rebinding protection ─────────────────────────────────────────────
+# The MCP SDK rejects requests whose Host/Origin header isn't in these lists.
+# Add the public hostname(s) Caddy fronts.
+PUBLIC_HOSTS=127.0.0.1:*,localhost:*,[::1]:*,mcp.kapruka.com
+PUBLIC_ORIGINS=http://127.0.0.1:*,http://localhost:*,http://[::1]:*,https://mcp.kapruka.com
+
+
+
+================================================
+FILE: deploy/README.md
+================================================
+# Deploying kapruka-mcp to production
+
+Target server: `deploy@204.168.201.127` (`reviewguru-prod`, Ubuntu 24.04).
+Public hostname: `mcp.kapruka.com` (Caddy → `127.0.0.1:3200` → systemd unit).
+
+## One-time bootstrap
+
+Do these steps once on the server, as the `deploy` user.
+
+### 1. DNS
+
+Point `mcp.kapruka.com` (A record) at `204.168.201.127`. If Cloudflare is in
+front, set the proxy to **DNS only** (grey cloud) until Caddy issues the cert,
+then you can switch back to proxied if you want.
+
+Verify:
+
+```bash
+dig +short mcp.kapruka.com   # → 204.168.201.127
+```
+
+### 2. Create the project directory and venv
+
+SSH in, then:
+
+```bash
+sudo mkdir -p /srv/kapruka-mcp
+sudo chown deploy:deploy /srv/kapruka-mcp
+cd /srv/kapruka-mcp
+
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+```
+
+### 3. First code drop
+
+From your laptop:
+
+```bash
+cd ~/mycode/kapruka_mcp
+bash deploy/sync-to-prod.sh
+```
+
+The first run will fail at the "restart" step because the systemd unit doesn't
+exist yet — that's expected. Continue with step 4.
+
+### 4. Drop the env file
+
+On the server:
+
+```bash
+cat > /srv/kapruka-mcp/.env <<'EOF'
+KAPRUKA_API_BASE_URL=https://www.kapruka.com
+KAPRUKA_API_KEY=<the real internal key>
+MCP_HOST=127.0.0.1
+MCP_PORT=3200
+LOG_LEVEL=INFO
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_PER_MINUTE=60
+TRUSTED_PROXIES=127.0.0.1,::1
+EOF
+chmod 600 /srv/kapruka-mcp/.env
+```
+
+### 5. Install the systemd unit
+
+From your laptop, ship the unit file:
+
+```bash
+scp -i ../reviewsguru.lk/.deploy/reviewguru_ed25519 \
+    deploy/kapruka-mcp.service \
+    deploy@204.168.201.127:/tmp/kapruka-mcp.service
+```
+
+On the server:
+
+```bash
+sudo mv /tmp/kapruka-mcp.service /etc/systemd/system/kapruka-mcp.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now kapruka-mcp
+sudo systemctl status kapruka-mcp --no-pager
+journalctl -u kapruka-mcp -n 30 --no-pager
+```
+
+Local smoke test:
+
+```bash
+curl -i http://127.0.0.1:3200/health
+# expect: HTTP/1.1 200 OK + {"status":"ok"} + RateLimit-* headers
+```
+
+### 6. Add the Caddy vhost
+
+From your laptop:
+
+```bash
+scp -i ../reviewsguru.lk/.deploy/reviewguru_ed25519 \
+    deploy/Caddyfile.snippet \
+    deploy@204.168.201.127:/tmp/kapruka-mcp.caddy
+```
+
+On the server:
+
+```bash
+sudo bash -c 'cat /tmp/kapruka-mcp.caddy >> /etc/caddy/Caddyfile'
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+Caddy will obtain a Let's Encrypt cert on first request to `mcp.kapruka.com`.
+
+Final check from anywhere:
+
+```bash
+curl -i https://mcp.kapruka.com/health
+```
+
+## Ongoing deploys
+
+Just run from your laptop:
+
+```bash
+bash deploy/sync-to-prod.sh
+```
+
+This syncs `src/`, `cli.py`, `pyproject.toml`, reinstalls deps if they changed,
+restarts the systemd unit, and smoke-tests `/health`.
+
+## Useful operations
+
+```bash
+# tail logs
+ssh deploy@204.168.201.127 'journalctl -u kapruka-mcp -f'
+
+# cache stats (hits/misses/size)
+curl https://mcp.kapruka.com/stats
+
+# restart
+ssh deploy@204.168.201.127 'sudo systemctl restart kapruka-mcp'
+
+# stop
+ssh deploy@204.168.201.127 'sudo systemctl stop kapruka-mcp'
+```
+
+## Connecting from Claude Desktop
+
+Add to `~/Library/Application Support/Claude/claude_desktop_config.json`
+(or `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
+
+```json
+{
+  "mcpServers": {
+    "kapruka": {
+      "url": "https://mcp.kapruka.com/mcp"
+    }
+  }
+}
+```
+
+No auth needed for the free public read-only tier (60 req/min per IP).
+
+
+
+================================================
+FILE: deploy/Caddyfile.snippet
+================================================
+# Append this block to /etc/caddy/Caddyfile and run `sudo systemctl reload caddy`.
+# DNS for mcp.kapruka.com points at Cloudflare (CF Business proxy enabled).
+# CF terminates TLS at edge and re-encrypts to origin (Full strict).
+# CF sends the real client IP in the CF-Connecting-IP header — we use that
+# for X-Real-IP so the per-IP rate limiter sees real clients, not CF edges.
+
+mcp.kapruka.com {
+	encode zstd gzip
+
+	handle /robots.txt {
+		respond "User-agent: *\nDisallow:\n" 200
+	}
+
+	# Reverse-proxy everything else to the Python MCP server.
+	# Streamable-HTTP MCP needs request streaming and long-lived connections.
+	reverse_proxy 127.0.0.1:3200 {
+		# Real client IP comes from Cloudflare; fall back to remote_host if absent.
+		header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+		header_up X-Forwarded-Proto https
+		# Don't buffer SSE; allow long timeouts for MCP streams.
+		flush_interval -1
+		transport http {
+			read_timeout 5m
+			write_timeout 5m
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+}
+
+
+
+================================================
+FILE: deploy/kapruka-mcp.service
+================================================
+[Unit]
+Description=Kapruka MCP Server (Python / streamable-http)
+After=network-online.target
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+User=deploy
+Group=deploy
+WorkingDirectory=/srv/kapruka-mcp
+EnvironmentFile=/srv/kapruka-mcp/.env
+ExecStart=/srv/kapruka-mcp/.venv/bin/python -m src.server
+
+Restart=always
+RestartSec=5
+
+# Logging → journal
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kapruka-mcp
+
+# Security hardening (matches the lightly-trusted public-facing service profile)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target
+
+
+
+================================================
+FILE: deploy/sync-to-prod.sh
+================================================
+#!/usr/bin/env bash
+# Sync local source changes to the production server and restart the MCP service.
+#
+# Usage:
+#   bash deploy/sync-to-prod.sh
+#
+# What gets synced:
+#   - src/                    (Python sources)
+#   - cli.py                  (entry point)
+#   - pyproject.toml          (deps — triggers pip install if changed)
+#
+# What does NOT sync:
+#   - .venv, __pycache__, .pytest_cache
+#   - .env (server has its own /srv/kapruka-mcp/.env, not in repo)
+#   - tests/, scripts/, deploy/
+#
+# First-time bootstrap on the server is documented in deploy/README.md.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+SERVER_USER=deploy
+SERVER_HOST=204.168.201.127
+SERVER_PATH=/srv/kapruka-mcp
+KEY=../reviewsguru.lk/.deploy/reviewguru_ed25519
+
+if [ ! -f "$KEY" ]; then
+  echo "ERROR: SSH key not found at $KEY" >&2
+  echo "Update KEY in this script or copy reviewguru_ed25519 to a known location." >&2
+  exit 1
+fi
+
+echo "==== 1/3 ship src/ + cli.py + pyproject.toml ===="
+tar --exclude='__pycache__' --exclude='*.pyc' -czf - \
+    src/ cli.py pyproject.toml \
+  | ssh -i "$KEY" "$SERVER_USER@$SERVER_HOST" \
+    "cd $SERVER_PATH && tar -xzf -"
+
+echo "==== 2/3 reinstall deps if pyproject.toml changed, then restart ===="
+ssh -i "$KEY" "$SERVER_USER@$SERVER_HOST" 'bash -s' <<'REMOTE'
+set -euo pipefail
+cd /srv/kapruka-mcp
+
+# Has pyproject.toml been touched since last install?
+marker=".venv/.last_install_hash"
+current=$(sha256sum pyproject.toml | awk '{print $1}')
+previous=$(cat "$marker" 2>/dev/null || echo "")
+
+if [ "$current" != "$previous" ]; then
+  echo "deps changed — reinstalling"
+  .venv/bin/pip install --quiet --upgrade -e .
+  echo "$current" > "$marker"
+else
+  echo "deps unchanged — skipping pip install"
+fi
+
+sudo systemctl restart kapruka-mcp
+sleep 2
+sudo systemctl is-active kapruka-mcp
+REMOTE
+
+echo "==== 3/3 smoke test ===="
+ssh -i "$KEY" "$SERVER_USER@$SERVER_HOST" \
+  'curl -fsS -o /dev/null -w "  /health → HTTP %{http_code}\n" http://127.0.0.1:3200/health'
+
+curl -fsS -o /dev/null -w "  https://mcp.kapruka.com/health → HTTP %{http_code}\n" \
+  --max-time 10 https://mcp.kapruka.com/health || \
+  echo "  (public URL not reachable yet — DNS/Caddy may still be propagating)"
+
+echo ""
+echo "==== DONE ===="
+
+
+
+================================================
+FILE: docs/api-enhancements-v2.md
+================================================
+# Kapruka REST API — Enhancements for MCP v2
+
+**Audience:** Kapruka Java backend team
+**Owner (MCP side):** dulith@gmail.com
+**Status:** Spec — ready for estimation
+**Goal:** Enable LLM-powered shopping agents (Claude, ChatGPT, Cursor, etc.) to close real purchase conversations through `mcp.kapruka.com`. Without these, agents can only browse — they can't answer "can I get this delivered to Galle today?" or "show me cakes under Rs.5000."
+
+---
+
+## 1. Conventions (no change from existing endpoints)
+
+- **Transport:** Same JSP gateway — `GET https://www.kapruka.com/tools/commerce_phase1.jsp?endpoint=<name>&...`
+- **Auth:** Existing `Authorization: Bearer <key>` header (internal MCP key)
+- **Response:** `application/json; charset=utf-8`
+- **Errors:** Standard HTTP codes (400 bad request, 404 not found, 422 validation, 429 rate-limit, 5xx server). Body should be JSON: `{"error": {"code": "<machine_code>", "message": "<human>", "suggestions": [...]?}}`. The MCP layer already handles all these.
+- **Timezone:** All timestamps and "today" logic must be computed server-side in **Asia/Colombo (UTC+05:30)**. Do not trust MCP-side clock.
+- **Currency:** All delivery prices in **LKR** (delivery is intra–Sri Lanka only). Product prices continue to honor the existing `currency=` param.
+- **Calendar:** Kapruka delivers every day. Special-occasion shutdowns (very rare) are out of scope for v2 — just assume daily operation.
+
+**Order model assumption (confirmed with product owner):**
+> An order is delivered as a single unit at a single rate. Kapruka does not partially fulfill or split shipments. The delivery rate is flat per order, regardless of item count.
+
+---
+
+## 2. New endpoints
+
+### 2.1 `endpoint=delivery_cities` — list of supported delivery cities
+
+**Why:** Lets the MCP layer (and the LLM agent) validate / autocomplete city names before asking for rates. Today the agent has no idea whether "Anuradhapura" or "Anuradapura" or "Anuradhapuraya" is the canonical form.
+
+**Request params:** *(none)*
+
+**Response:**
+```json
+{
+  "cities": [
+    { "name": "Colombo",      "aliases": ["Kolomba", "කොළඹ"] },
+    { "name": "Anuradhapura", "aliases": ["Anuradapura"] },
+    { "name": "Galle",        "aliases": ["ගාල්ල"] },
+    { "name": "Kandy",        "aliases": ["මහනුවර"] }
+  ]
+}
+```
+
+**Field rules:**
+- `name`: canonical English form, Title Case. Used as the `city=` value for the other delivery endpoints.
+- `aliases`: optional list of common misspellings + Sinhala/Tamil names. Empty array if none.
+
+**Recommended cache TTL (MCP side):** 24 hours. Cities change very rarely.
+
+---
+
+### 2.2 `endpoint=delivery_rates` — flat rates for a city
+
+**Why:** Agents need to quote "Rs.500 same-day, Rs.350 parcel" *before* the user picks a product, so they can frame total cost.
+
+**Request params:**
+| Param | Type | Required | Notes |
+|---|---|---|---|
+| `city` | string | yes | Canonical name from `delivery_cities` (case-insensitive match acceptable) |
+
+**Response:**
+```json
+{
+  "city": "Anuradhapura",
+  "currency": "LKR",
+  "rates": {
+    "same_day": { "available": true, "price": 800 },
+    "parcel":   { "available": true, "price": 350, "eta_days": 3 }
+  }
+}
+```
+
+**Field rules:**
+- `rates.same_day.available`: false if the city has no same-day route at all (e.g. far rural area).
+- `rates.parcel.eta_days`: integer max number of days from order placement (you said "within 3 days").
+- Prices are **flat per order** (regardless of item count) — see order model assumption in §1.
+
+**Errors:**
+- `404` `{"error": {"code": "city_not_found", "message": "Unknown city 'Anaradapura'", "suggestions": ["Anuradhapura"]}}`
+
+**Recommended cache TTL (MCP side):** 6 hours. Rates change infrequently but you may want to bump them seasonally.
+
+---
+
+### 2.3 `endpoint=delivery_check` — "can I get an order to this city today?" feasibility
+
+**Why:** This is the question every shopping agent asks. It combines current Sri Lanka time and the city's same-day cutoff into a single yes/no with the next available date if today is too late.
+
+**Request params:**
+| Param | Type | Required | Notes |
+|---|---|---|---|
+| `city` | string | yes | Canonical city name |
+| `mode` | string | optional | `same_day` \| `parcel` \| `any` (default: `any`) |
+
+**Note on perishability:** Backend does **not** need to expose a `perishable` flag per product or accept `product_id` here. The MCP layer heuristically marks products with codes starting `cake*`, `flower*`, or `combo*` as perishable and warns the agent that parcel mode is unreliable for them. This isn't 100% safe, but it covers the bulk of the perishable catalog without backend changes.
+
+**Response:**
+```json
+{
+  "city": "Anuradhapura",
+  "now": "2026-04-27T14:23:00+05:30",
+  "options": [
+    {
+      "mode": "same_day",
+      "available": false,
+      "reason": "Same-day cutoff for Anuradhapura is 11:00 — currently 14:23",
+      "next_available_date": "2026-04-28",
+      "price": 800,
+      "currency": "LKR"
+    },
+    {
+      "mode": "parcel",
+      "available": true,
+      "earliest_delivery_date": "2026-04-30",
+      "price": 350,
+      "currency": "LKR"
+    }
+  ]
+}
+```
+
+**Field rules per option:**
+- `available`: boolean, can-this-mode-deliver-an-order-placed-right-now.
+- `reason`: human-readable explanation when `available=false`. Cite the cutoff time and current time.
+- `next_available_date` (only when `available=false`): ISO date when this mode will work — typically tomorrow.
+- `earliest_delivery_date` (only when `available=true`, parcel mode): ISO date when the buyer can expect arrival (today + `eta_days`).
+- For `same_day` when available, no date field is needed (it's today).
+
+**Edge cases:**
+- Late-night order (e.g. 23:30): same-day cutoff already passed → `same_day.available=false`, `next_available_date` = tomorrow.
+- City with no same-day route: `same_day.available=false`, `reason` cites the absence (no `next_available_date`, since no date will help).
+
+**Errors:**
+- `404` `city_not_found` (same as 2.2)
+
+**Recommended cache TTL (MCP side):** 0 (uncached). Real-time — `now` is part of the answer.
+
+---
+
+### 2.4 `endpoint=product_related` — related products for a given product
+
+**Why:** Agents recommend "you might also like…" after a user shows interest. Without this, every recommendation requires a fresh search, which is wasteful and lower quality.
+
+**Request params:**
+| Param | Type | Required | Notes |
+|---|---|---|---|
+| `product_id` | string | yes | The seed product |
+| `limit` | int | optional | Default 10, max 20 |
+| `currency` | string | optional | Default LKR. Same enum as existing `products_search` |
+
+**Response:** Reuse the **exact same item shape** as `products_search.results[]` so MCP can format identically.
+
+```json
+{
+  "results": [
+    {
+      "id": "cake00ka002099",
+      "name": "Chocolate Truffle Cake",
+      "summary": "...",
+      "price": { "amount": 4500, "currency": "LKR" },
+      "compare_at_price": null,
+      "in_stock": true,
+      "stock_level": "high",
+      "image_url": "https://www.kapruka.com/...",
+      "category": { "id": "cat_cakes", "name": "Cakes", "slug": "cakes" },
+      "rating": null,
+      "ships_internationally": false,
+      "url": "https://www.kapruka.com/..."
+    }
+  ]
+}
+```
+
+**Field rules:**
+- Algorithm choice is yours — co-purchase, same category + similar price, same vendor, ML recs, anything. Just be consistent.
+- If the product has fewer than `limit` related products, return however many exist. Don't pad with random items.
+- Return `[]` (200 OK with empty results) for products with no relations, not 404.
+
+**Errors:**
+- `404` `product_not_found`
+
+**Recommended cache TTL (MCP side):** 1 hour. Recommendations are stable but should reflect catalog changes within a working day.
+
+---
+
+## 3. Extensions to existing `endpoint=products_search`
+
+Add these query params (all optional, all backwards-compatible):
+
+| Param | Type | Notes |
+|---|---|---|
+| `min_price` | number | Inclusive. Interpreted in the requested `currency`. |
+| `max_price` | number | Inclusive. Interpreted in the requested `currency`. |
+| `in_stock_only` | bool | Default `false`. When `true`, exclude out-of-stock items. |
+| `sort` | enum | `relevance` (default) \| `price_asc` \| `price_desc` \| `newest` \| `bestseller` |
+
+**Sort definitions to confirm with the team:**
+- `relevance`: existing default ranking — leave as-is.
+- `price_asc` / `price_desc`: by `price.amount` after FX conversion to the requested currency.
+- `newest`: by product listing date (earliest publication on Kapruka.com), descending.
+- `bestseller`: by lifetime order count or trailing-30-day order count — your call which is more useful.
+
+**Response:** No shape change. The existing `applied_filters` block should reflect the new filters that were applied:
+
+```json
+"applied_filters": {
+  "q": "cake",
+  "limit": 20,
+  "in_stock_only": true,
+  "min_price": 1000,
+  "max_price": 5000,
+  "sort": "price_asc"
+}
+```
+
+**No change to caching.** The existing 5-minute MCP TTL still applies; the filters become part of the cache key automatically.
+
+---
+
+## 4. Open questions / decisions for the team
+
+1. **Bestseller sort scrape risk.** A naive `sort=bestseller` with deep pagination = "give me your top 1000 SKUs." We've capped MCP search to 3 pages × 20 = 60 results, so this is contained — but flagging in case you want to gate `bestseller` behind a "featured-only" cap (e.g. max 50 results regardless of pagination).
+
+2. **City fuzzy matching.** When a user types "Anaradapura," should the **backend** do fuzzy match and return a 200 with the canonical city in the response, or should it 404 with `suggestions` and let the MCP retry? My recommendation: **404 + suggestions** — keeps responses cacheable and lets the LLM re-prompt the user. But either works.
+
+3. **Same-day cutoff configuration.** Confirmed cutoffs are **per-city** (not per-product, not global). Where should they be stored — DB table `delivery_city_cutoffs`, properties file, or admin-configurable? Backend team's call — just confirm there's a single source of truth that ops can edit.
+
+4. **Rate currency.** Confirmed delivery prices are LKR-only? Some expat-facing flows (gift to a Sri Lankan address, paid by an AUD card) may want delivery quoted in the buyer's currency. For v2 I'd say keep it LKR and let the MCP convert if needed, but want your read.
+
+5. **Versioning.** New endpoints in the same JSP gateway, or a clean break to `/tools/commerce_v2.jsp`? Either is fine for the MCP — same client class either way.
+
+6. **`product_related` algorithm transparency.** Should the response include a `relation_type` field per item (e.g. `"same_category"`, `"same_vendor"`, `"co_purchased"`) so the agent can say *why* it's recommending this? Optional but helps trust.
+
+---
+
+## 5. Out of scope for v2 (flagging so we don't accidentally build them)
+
+- **Reviews / ratings.** We'll add later as `endpoint=product_reviews`. Don't block v2 on this.
+- **Order placement / cart.** MCP stays read-only in this phase. Write-side is a separate security review.
+- **User auth / personalisation.** No per-user state. All endpoints are anonymous-public.
+- **Search suggest / autocomplete.** Agents can just search; not worth a dedicated endpoint yet.
+- **Per-product perishable flag on backend.** MCP will heuristically detect via product code prefix (`cake*`, `flower*`, `combo*`) — not 100% accurate but acceptable for v2.
+- **Holiday / Poya-day calendar.** Kapruka delivers daily. Special-occasion shutdowns are rare and out of scope.
+- **Vendor warehouse / multi-hub fulfillment.** All delivery is treated as Kapruka-fulfilled from a single dispatch model (whole-order, single rate).
+
+---
+
+## 6. Rough delivery order suggestion
+
+If estimation is tight, ship in this order — each is independently useful:
+
+1. `delivery_cities` + `delivery_rates` — unlocks accurate cost quotes (1–2 days)
+2. `products_search` filter extensions — biggest UX win for the smallest effort (1 day)
+3. `product_related` — agent recommendation quality (2–3 days)
+4. `delivery_check` — needs city-cutoff config table + real-time clock logic (2–3 days)
+
+Total estimate: ~1.5 weeks one engineer, less if work is parallelized.
+
+
+
+================================================
+FILE: docs/checkout-api-brief.md
+================================================
+# Kapruka REST API — Checkout / Order Creation Endpoint
+
+**Audience:** Kapruka Java backend team
+**Owner (MCP side):** Dulith — dulith@gmail.com
+**Status:** Spec — ready for estimation
+**Why this matters:** The Kapruka MCP server already lets LLMs (Claude, ChatGPT, Cursor, the in-house Kapri shopping agent) discover products and quote delivery. They can browse and recommend, but they can't *close a sale*. This endpoint lets a chat-based shopping agent take a complete order conversationally and hand the customer a one-click pay link that lands directly on a Kapruka checkout page. Customer experience: "yes I'll buy" → click → enter card → done. Without this endpoint, the agent has to dump the cart into a copy-paste URL or send the user back to the website to start over.
+
+---
+
+## 1. Conventions (match the existing product API exactly)
+
+- **Path:** `POST /tools/commerce_phase1.jsp?endpoint=create_order` — same JSP gateway as `product`, `products_search`, `delivery_check`, etc.
+- **Auth:** Same `Authorization: Bearer <agent-token>` the existing endpoints use.
+- **Content type:** Request body `application/json`. Response `application/json; charset=UTF-8`.
+- **Error envelope:** Same shape as the existing endpoints — `{"error": {"code": "...", "message": "...", "details": {…}}}`. See §4 for the codes MCP needs.
+- **Currency:** All money fields in LKR. Multi-currency pricing is out of scope for v1.
+- **Dates:** ISO `YYYY-MM-DD` in Asia/Colombo. Server-authoritative — don't trust client clock.
+- **Timestamps:** ISO 8601 with explicit UTC offset (e.g. `2026-05-20T11:30:00+05:30` or `2026-05-20T06:00:00Z` — either works).
+
+---
+
+## 2. Request
+
+### Body (JSON)
+
+```json
+{
+  "auth_token": null,
+  "idempotency_key": "550e8400-e29b-41d4-a716-446655440000",
+  "cart": [
+    { "product_id": "cake00ka002034", "quantity": 1, "icing_text": "Happy Birthday Ammi!" }
+  ],
+  "recipient": { "name": "Priya Silva", "phone": "+94771234567" },
+  "delivery": {
+    "address": "123 Peradeniya Road",
+    "city": "Kandy",
+    "location_type": "house",
+    "date": "2026-05-20",
+    "instructions": "Call before arriving"
+  },
+  "sender": { "name": "Dulith Herath", "anonymous": false },
+  "gift_message": "Wishing you joy always!",
+  "addons": { "premium_photo": true }
+}
+```
+
+### Field rules
+
+| Field | Required | Notes |
+|---|---|---|
+| `auth_token` | no | Always `null` in v1 (guest checkout). Reserved so logged-in flow can drop in later. |
+| `idempotency_key` | yes | UUIDv4 generated by the MCP per call. See §6. |
+| `cart` | yes | Min 1 item. |
+| `cart[].product_id` | yes | Existing Kapruka product ID (same IDs returned from `products_search`). |
+| `cart[].quantity` | no | Default 1. Integer ≥ 1. |
+| `cart[].icing_text` | no | Only meaningful when product is a cake. Silently ignore on other products (don't error). |
+| `recipient.name` | yes | Free text, 1–80 chars. |
+| `recipient.phone` | yes | E.164 preferred. Backend free to accept local SL format too (`077…`) and normalise. |
+| `delivery.address` | yes | Free text. Up to 250 chars suggested. |
+| `delivery.city` | yes | Must be one of Kapruka's delivery cities. Use existing `delivery_cities` list for validation. |
+| `delivery.location_type` | no | One of `house`, `apartment`, `office`, `other`. Default `house`. |
+| `delivery.date` | yes | YYYY-MM-DD. Must be today (Asia/Colombo) or future. Must be deliverable to the city — reuse the existing `delivery_check` logic. |
+| `delivery.instructions` | no | Free text. |
+| `sender.name` | yes | Displayed on gift card / order email. |
+| `sender.anonymous` | no | If true, gift card shows "Anonymous". Default false. |
+| `gift_message` | no | Free text, up to ~300 chars. |
+| `addons.premium_photo` | no | Boolean. Adds delivery-moment photo service. Default false. The `addons` object is kept (rather than a flat `premium_photo` field) so future addons can slot in without a schema break. |
+
+---
+
+## 3. Success response
+
+**HTTP 200**
+
+```json
+{
+  "checkout_url": "https://www.kapruka.com/checkout?token=abc123xyz",
+  "order_ref":    "ORD-20260520-7823",
+  "summary": {
+    "items_total_lkr":   5250,
+    "delivery_fee_lkr":  1075,
+    "addons_total_lkr":  300,
+    "grand_total_lkr":   6625
+  },
+  "expires_at": "2026-05-20T11:30:00+05:30"
+}
+```
+
+### Field rules
+
+| Field | Notes |
+|---|---|
+| `checkout_url` | Public URL on `kapruka.com`. Loads a payment page **without** requiring login. Token is in the URL or a cookie set on first load — your call. |
+| `order_ref` | Human-readable order reference shown to the customer. Format is your call; suggestion: `ORD-YYYYMMDD-<n>`. |
+| `summary.*_lkr` | Integer LKR. Sum of the three subtotals must equal `grand_total_lkr` — MCP will assert this. |
+| `expires_at` | When the `checkout_url` token stops working. 60 minutes from call time is the v1 target — see §5. |
+
+---
+
+## 4. Errors
+
+Return non-200 with the **same JSON envelope you already use** on the existing endpoints:
+
+```json
+{
+  "error": {
+    "code": "product_out_of_stock",
+    "message": "'Chocolate Truffle Cake' is currently out of stock.",
+    "details": { "product_id": "cake00ka002034" }
+  }
+}
+```
+
+(MCP already parses this shape from `delivery_rates`, `delivery_check`, etc. — same code path.)
+
+Error cases the MCP needs to translate to the chat agent (suggested HTTP status + code; pick names that align with your existing catalogue):
+
+| HTTP | code | When |
+|---|---|---|
+| 400 | `empty_cart` | Cart array is empty |
+| 400 | `missing_field` | A required field is null/missing; include field name in `details` |
+| 400 | `past_delivery_date` | `delivery.date` is before today in Asia/Colombo |
+| 404 | `product_not_found` | A `product_id` doesn't exist or has been removed |
+| 409 | `product_out_of_stock` | An item is unavailable in the requested quantity |
+| 422 | `city_not_deliverable` | `delivery.city` not in Kapruka's network |
+| 422 | `date_not_deliverable` | City is valid but won't deliver on that date (cutoff missed, etc.) |
+| 5xx | `internal_error` | Anything else; include a correlation ID in `details` for support |
+
+Multiple validation errors at once: send the first one or send a list — either works for MCP, just be consistent.
+
+---
+
+## 5. Token / URL / expiry semantics
+
+**What MCP needs you to guarantee:**
+
+- The `checkout_url` is loadable by an unauthenticated visitor (the customer didn't log in, possibly never has a Kapruka account).
+- The URL token is opaque, unforgeable, and single-use for this one order.
+- Loading the URL after `expires_at` shows a clean expiry page on `kapruka.com` — not an error, not a 500. Suggested copy: *"This checkout link has expired. Start a fresh order from kapruka.com or ask your assistant to create a new order."*
+- After a successful payment, the URL self-invalidates (preventing accidental double-charge if the agent re-shares the link).
+
+**What you decide:**
+
+- Token format (random opaque, signed JWT, encrypted blob — any of these is fine)
+- Storage (Redis, DB row with expiry, signed cookie — your call)
+- The actual checkout page UI / payment processor integration
+
+**v1 expiry: 60 minutes** — confirmed. Configurable on your side is welcome; MCP reads `expires_at` from your response so you can change it later without breaking us.
+
+---
+
+## 6. Idempotency
+
+The MCP server may retry `create_order` calls on transient errors (network blips, 5xx). To prevent duplicate orders for the same customer interaction, MCP sends an `idempotency_key` field on every call (UUIDv4, client-generated).
+
+**Suggested backend behavior:**
+
+- Key the response cache on `(agent_token, idempotency_key)`.
+- If you receive a duplicate key within the cache window, return the cached response — same `checkout_url`, same `order_ref`, same `expires_at`.
+- Cache for ~5 minutes (long enough to cover MCP retries, short enough to keep memory bounded).
+- After the cache expires, an identical-key call would create a new order (rare in practice).
+
+**If you can't ship idempotency in v1:** MCP will still send the key for forward compatibility — you can ignore it. We'll accept the (tiny) risk of duplicates from retries.
+
+---
+
+## 7. Price lock
+
+This is the most important behavioral guarantee.
+
+**Rule:** the totals returned in `summary` are LOCKED for the lifetime of the `checkout_url`. The customer pays exactly `grand_total_lkr`, regardless of catalog price changes between create-order and pay.
+
+**Why it matters:** The chat agent quotes a price to the customer. The customer takes 30 minutes to decide. In that window the catalog price could change. The customer must NOT pay more than what was quoted.
+
+**Implementation suggestions (yours to decide):**
+- Snapshot each item's price (in LKR) at create-order time; persist with the order/session record.
+- Calculate `grand_total_lkr` once, store it, charge that fixed amount at payment.
+
+---
+
+## 8. Stock semantics — pick one
+
+This needs a product call. Two viable approaches:
+
+**Option A — Check at create, no reservation:**
+- At `create_order`: query stock; reject with `product_out_of_stock` if any item is short.
+- No reservation during the 60-min window.
+- Risk: stock could drop to zero between create and pay → customer pays, then we either backfill from new stock or refund.
+- Simpler to build. Acceptable for v1 if stock-drop rate is low.
+
+**Option B — Reserve at create:**
+- At `create_order`: atomically decrement available stock by the requested quantity.
+- If payment succeeds → conversion permanent.
+- If `expires_at` passes without payment → release the reservation back to stock.
+- Eliminates the race but adds complexity (you need an expiry-driven release job).
+
+**MCP recommendation:** A for v1 (simpler), evolve to B if we see double-booking issues in the field.
+
+---
+
+## 9. Out of scope for v1
+
+Listing what we deliberately do NOT need:
+- Logged-in flow (`auth_token` always null — but design session so a user token can drop in later without breaking the request schema)
+- Multi-currency payment (LKR only)
+- Partial cart fulfillment (orders are whole — confirmed earlier)
+- Refund / cancellation API (separate endpoint when needed)
+- Address validation / postal lookup
+- Gift wrap or packaging options beyond the two addons listed
+- Notification side-effects (SMS / email confirmation) — Kapruka backend already handles these for normal orders; just reuse
+- MCP-side order history lookup (separate `get_order` endpoint when needed)
+
+---
+
+## 10. Open product questions
+
+These need a yes/no or pick-one before the team can finalize:
+
+1. **Stock semantics — A or B in §8?**
+2. **Idempotency — can you ship it in v1, or skip?**
+3. **`premium_photo` pricing — flat LKR fee, product-dependent, or city-dependent? Whatever it is, the cost must roll up into `addons_total_lkr`.**
+4. **`recipient.phone` format — strict E.164 or also accept local SL formats (`077…`, `0117…`)? Recommend: accept both, normalise on your side.**
+5. **Cart caps — max items per order, max quantity per item, max `grand_total_lkr`? Sensible defaults: 20 items, qty 99 per item, no total cap.**
+6. **Order visibility after login — if a customer later logs into kapruka.com using an email matching the recipient or sender, should this guest order appear in their order history? (Recommend: yes if email matches; ignore if not. Future enhancement.)**
+7. **Address shape — one freeform `address` string vs. broken-out street / postal code / landmark fields. v1 spec uses freeform; broken-out is more delivery-friendly but more typing for the chat agent. Pick.**
+8. **`expires_at` clock skew — if the URL is loaded right around the 60-min boundary, does your payment gateway permit the charge or reject? Recommend: a 60-second grace period in the gateway to avoid customer frustration.**
+9. **Anonymous sender — when `sender.anonymous=true`, does the gift card literally print "Anonymous" or omit the sender line entirely? (Visual question for the gift-card designer.)**
+
+---
+
+## 11. Rough delivery order suggestion
+
+If estimation pressure is on, ship in this order:
+
+1. Happy path — POST endpoint, request validation, persistence, `checkout_url` minting (3–4 days)
+2. Price lock + summary calculation (1 day)
+3. Stock check (option A) + error catalogue (1 day)
+4. Token expiry + clean expiry page on kapruka.com (1–2 days)
+5. Idempotency cache (1 day)
+
+Total estimate: ~1.5–2 weeks one engineer.
+
+
+
+================================================
+FILE: docs/eagle-dash-handover.md
+================================================
+# Kapruka MCP — Activity Data Handover for Eagle Dash
+
+**Audience:** Eagle reporting dashboard project
+**Source system:** Kapruka MCP server at `https://mcp.kapruka.com`
+**Updated:** 2026-05-06
+
+This document is everything the dash project needs to build usage reports for the Kapruka MCP. Start at §1 (connection), then §3 (schema). §5 has copy-paste SQL for the reports we already know we want.
+
+---
+
+## 1. Connection
+
+| Field | Value |
+|---|---|
+| Host | `23.111.183.104` |
+| Port | `5432` |
+| Database | `eagle` |
+| User | `mcp_reports` |
+| Password | **Not in this repo** — request from the MCP server owner (see §6) |
+| SSL | **Required** (`sslmode=require`, no client cert) |
+
+**Connection string template:**
+```
+postgresql://mcp_reports:<URL-ENCODED-PASSWORD>@23.111.183.104:5432/eagle?sslmode=require
+```
+URL-encode the password: `!` → `%21`, `#` → `%23`, `@` → `%40`, etc.
+
+**Permissions:** `mcp_reports` is **SELECT-only** on `mcp_activity`. INSERT/UPDATE/DELETE are blocked at the role level — safe to use directly from the dashboard backend without a write firewall.
+
+**Rotation:** Treat the password as production credentials. If it leaks, rotate via:
+```sql
+ALTER ROLE mcp_reports WITH PASSWORD '<new>';
+```
+Run as `eagle_root`.
+
+---
+
+## 2. What gets logged
+
+One row per HTTP request to the MCP endpoint (`/mcp`). That includes:
+
+- `initialize` — MCP session handshake (1 per new client connection)
+- `notifications/initialized` — sent by the client right after initialize
+- `tools/list` — client asking what tools exist
+- `tools/call` — actual tool invocations (the high-value rows)
+- Anything else MCP clients send (`ping`, `resources/list`, etc.)
+
+**What is NOT logged:**
+- Static asset hits (`/`, `/health`, `/stats`, `/robots.txt`) — middleware bypasses them
+- Tool **responses** (we capture size in bytes, but not the response body)
+- Anything if the Postgres pool is unreachable (logger silently no-ops; MCP keeps serving)
+
+**Logging is async + best-effort.** Entries go through a bounded in-memory queue (max 2000) drained by a background task. Under sustained DB outage, oldest entries are dropped — so don't expect 100% completeness during incidents. Expect >99.9% in normal operation.
+
+---
+
+## 3. Table schema
+
+```sql
+CREATE TABLE mcp_activity (
+    id              BIGSERIAL PRIMARY KEY,
+    ts              TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    client_ip       INET,
+    user_agent      TEXT,
+    session_id      TEXT,
+    mcp_method      TEXT,
+    tool_name       TEXT,
+    tool_args       JSONB,
+    status_code     INT,
+    latency_ms      INT,
+    error           TEXT,
+    request_bytes   INT,
+    response_bytes  INT,
+    forwarded_for   TEXT,
+    cf_ray          TEXT,
+    cf_country      TEXT
+);
+```
+
+### Column-by-column
+
+| Column | Type | What it means | Example | Notes |
+|---|---|---|---|---|
+| `id` | bigint | Surrogate PK, monotonically increasing | `42` | Use this for cursor pagination, not `ts`. |
+| `ts` | timestamptz | When the request was logged. Stored UTC. | `2026-05-06 12:16:18.449+00` | Convert to `Asia/Colombo` for SL-local reports: `ts AT TIME ZONE 'Asia/Colombo'` |
+| `client_ip` | inet | The real end-user IP. | `124.43.8.160` | Resolved with priority: `CF-Connecting-IP` → `X-Real-IP` → `X-Forwarded-For[0]` → ASGI peer. CF-Connecting-IP is set by Cloudflare and can't be spoofed through CF, so this is reliable for traffic that came through `mcp.kapruka.com`. |
+| `user_agent` | text | Raw `User-Agent` header. | `python-httpx/0.28.1`, `Claude/2.0 (Mac)` | Tells you which MCP client family is hitting the server — Claude Desktop, ChatGPT, Cursor, custom SDK, scrapers. |
+| `session_id` | text | MCP session id from the `Mcp-Session-Id` header. | `8c337adaf79b4b18a313b9d281f0d1e1` | One value per client connection. Use to stitch multi-call user journeys. NULL on the very first `initialize` call (issued in the response). |
+| `mcp_method` | text | MCP JSON-RPC method name from the request body. | `tools/call`, `tools/list`, `initialize`, `notifications/initialized`, `ping` | NULL when body wasn't JSON or wasn't a single object. Value `batch` for JSON-RPC batches. |
+| `tool_name` | text | Populated only when `mcp_method = 'tools/call'`. The specific tool invoked. | `kapruka_search_products`, `kapruka_check_delivery` | One of: `kapruka_search_products`, `kapruka_get_product`, `kapruka_list_categories`, `kapruka_list_delivery_cities`, `kapruka_check_delivery`. May grow over time. |
+| `tool_args` | jsonb | The `arguments` object the agent passed. | `{"params":{"q":"birthday cake","limit":10}}` | Truncated at 4 KiB; in that case the value is `{"_truncated":true,"preview":"..."}`. Use JSONB operators (`->>`) to slice: e.g. `tool_args->'params'->>'q'` for the search query. |
+| `status_code` | int | HTTP status code returned to the client. | `200`, `202`, `400`, `429`, `500` | `202` is normal for `notifications/*`. `429` = rate limited. `400` = bad input. `5xx` = server or upstream error. |
+| `latency_ms` | int | Wall-clock time from request start to last response byte. | `460`, `1170` | Includes upstream Kapruka API call + cache lookup + JSON serialization. Cached responses are typically <50 ms; cold cache is 100–2000 ms depending on tool. |
+| `error` | text | Exception type + message if an unhandled exception bubbled up. | `KaprukaAPIError: Unparseable response …` | Usually NULL. Non-NULL means our code crashed — separate from upstream-API errors that get caught and returned as 200 + error string in the result. Check `status_code >= 500` AND `error IS NOT NULL` for hard failures. |
+| `request_bytes` | int | Size of request body sent by client. | `156`, `1024` | Useful for spotting abusive payload sizes. |
+| `response_bytes` | int | Size of response body sent back. | `2400`, `15000` | Big responses = expensive search results or many products. |
+| `forwarded_for` | text | Raw `X-Forwarded-For` header chain — for diagnostics. | `124.43.8.160, 172.70.92.219` | Don't use this for "who is the user" — `client_ip` already resolved that. Keep this column for debugging the proxy chain. |
+| `cf_ray` | text | Cloudflare ray ID. | `9f7693e0292b4020-SIN` | Suffix indicates CF colo (e.g. `-SIN` = Singapore, `-CMB` = Colombo, `-LHR` = London). Useful for geo distribution by colo. |
+| `cf_country` | text | ISO-2 country code from `CF-IPCountry`. | `LK`, `US`, `AU`, `GB` | Cloudflare's geolocation of the client IP. **Use this for geo reports, not GeoIP-on-ip-yourself** — CF's accuracy is well above public maxmind. |
+
+### Indexes available
+
+```sql
+mcp_activity_ts_idx        (ts DESC)
+mcp_activity_client_ip_idx (client_ip)
+mcp_activity_tool_ts_idx   (tool_name, ts DESC) WHERE tool_name IS NOT NULL
+mcp_activity_session_idx   (session_id)         WHERE session_id IS NOT NULL
+```
+
+These cover the obvious access patterns (recent activity, per-IP lookups, per-tool trends, per-session journeys). If a particular dashboard query is slow, add a partial index — coordinate with the Kapruka MCP owner.
+
+---
+
+## 4. Quirks and gotchas
+
+1. **`client_ip` for non-CF traffic.** If anyone hits the origin directly (`204.168.201.127`) bypassing `mcp.kapruka.com`, `CF-Connecting-IP` is absent and `client_ip` falls back to whatever Caddy passed (likely the immediate peer). For the public dashboard, treat IPs without `cf_ray` as "non-CF" and exclude from geo reports if you want clean data.
+
+2. **`tool_args` may be truncated.** Anything over 4 KiB (rare but possible for huge inputs) is replaced with `{"_truncated": true, "preview": "<first 1000 chars>"}`. Filter with `tool_args ? '_truncated'` to spot them.
+
+3. **Rate-limited requests are still logged.** `status_code = 429` rows mean the client was rate-limited at the Python layer (60/min per IP). They're useful — they show abuse patterns. They will NOT have a `tool_name` because the request never reached the MCP dispatch.
+
+4. **`session_id` is NULL for the very first `initialize` request** because the server issues the session id in the response. Subsequent requests in the same session carry it. Don't `GROUP BY session_id` without filtering NULL — or you'll bucket all initial connections together.
+
+5. **Multiple sessions per IP.** A single user can open many sessions (each connection = new session id). For "who is using this," `client_ip` is the user-level grain; `session_id` is the conversation-level grain.
+
+6. **`user_agent` is not a unique client fingerprint.** Many MCP clients send the same SDK UA (`python-httpx/0.x` is common). Don't assume same UA = same person.
+
+7. **Backfill / retention.** No retention policy is configured today. Table is append-only. Coordinate with Kapruka MCP owner if you want a TTL (e.g. drop rows older than 12 months).
+
+8. **Schema may grow.** Columns will be added (never removed or renamed without notice). Write your queries with explicit column lists, not `SELECT *`, so dashboards don't break when new columns appear.
+
+---
+
+## 5. Starter queries for common reports
+
+### Traffic volume — daily requests, last 30 days
+```sql
+SELECT
+  date_trunc('day', ts AT TIME ZONE 'Asia/Colombo')::date AS day,
+  COUNT(*) AS requests,
+  COUNT(*) FILTER (WHERE mcp_method = 'tools/call') AS tool_calls,
+  COUNT(DISTINCT client_ip) AS unique_ips,
+  COUNT(DISTINCT session_id) AS sessions
+FROM mcp_activity
+WHERE ts >= NOW() - INTERVAL '30 days'
+GROUP BY 1
+ORDER BY 1;
+```
+
+### Tool popularity — last 7 days
+```sql
+SELECT
+  tool_name,
+  COUNT(*) AS calls,
+  COUNT(DISTINCT client_ip) AS unique_users,
+  ROUND(AVG(latency_ms))::int AS avg_ms,
+  PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms)::int AS p95_ms
+FROM mcp_activity
+WHERE ts >= NOW() - INTERVAL '7 days'
+  AND tool_name IS NOT NULL
+GROUP BY tool_name
+ORDER BY calls DESC;
+```
+
+### Top users by IP — last 24 hours
+```sql
+SELECT
+  client_ip,
+  cf_country,
+  COUNT(*) AS requests,
+  COUNT(DISTINCT session_id) AS sessions,
+  COUNT(DISTINCT tool_name) FILTER (WHERE tool_name IS NOT NULL) AS distinct_tools,
+  MIN(ts) AS first_seen,
+  MAX(ts) AS last_seen
+FROM mcp_activity
+WHERE ts >= NOW() - INTERVAL '24 hours'
+GROUP BY 1, 2
+ORDER BY requests DESC
+LIMIT 50;
+```
+
+### Geo distribution — last 30 days
+```sql
+SELECT
+  cf_country,
+  COUNT(DISTINCT client_ip) AS unique_users,
+  COUNT(*) AS requests
+FROM mcp_activity
+WHERE ts >= NOW() - INTERVAL '30 days'
+  AND cf_country IS NOT NULL
+GROUP BY 1
+ORDER BY unique_users DESC;
+```
+
+### Hourly heatmap — when do people use the MCP (Asia/Colombo time)
+```sql
+SELECT
+  EXTRACT(DOW  FROM ts AT TIME ZONE 'Asia/Colombo')::int AS dow,    -- 0 = Sunday
+  EXTRACT(HOUR FROM ts AT TIME ZONE 'Asia/Colombo')::int AS hour,
+  COUNT(*) AS requests
+FROM mcp_activity
+WHERE ts >= NOW() - INTERVAL '14 days'
+  AND mcp_method = 'tools/call'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+```
+
+### Top search queries — what are people looking for?
+```sql
+SELECT
+  LOWER(tool_args -> 'params' ->> 'q') AS query,
+  COUNT(*) AS searches,
+  COUNT(DISTINCT client_ip) AS searchers
+FROM mcp_activity
+WHERE tool_name = 'kapruka_search_products'
+  AND ts >= NOW() - INTERVAL '30 days'
+  AND tool_args -> 'params' ->> 'q' IS NOT NULL
+GROUP BY 1
+ORDER BY searches DESC
+LIMIT 50;
+```
+
+### Most-checked delivery cities
+```sql
+SELECT
+  tool_args -> 'params' ->> 'city' AS city,
+  COUNT(*) AS checks,
+  COUNT(DISTINCT client_ip) AS unique_users
+FROM mcp_activity
+WHERE tool_name = 'kapruka_check_delivery'
+  AND ts >= NOW() - INTERVAL '30 days'
+GROUP BY 1
+ORDER BY checks DESC
+LIMIT 30;
+```
+
+### Client UA breakdown — which LLM platforms?
+```sql
+SELECT
+  CASE
+    WHEN user_agent LIKE 'Claude%'  THEN 'Claude'
+    WHEN user_agent LIKE '%ChatGPT%' OR user_agent LIKE '%openai%' THEN 'ChatGPT'
+    WHEN user_agent LIKE '%cursor%' THEN 'Cursor'
+    WHEN user_agent LIKE 'python-httpx%' THEN 'python-httpx (custom client)'
+    WHEN user_agent LIKE 'Mozilla%' THEN 'Browser'
+    ELSE COALESCE(user_agent, '<unknown>')
+  END AS client_family,
+  COUNT(*) AS requests,
+  COUNT(DISTINCT client_ip) AS unique_users
+FROM mcp_activity
+WHERE ts >= NOW() - INTERVAL '30 days'
+GROUP BY 1
+ORDER BY requests DESC;
+```
+
+### Error rate per tool
+```sql
+SELECT
+  tool_name,
+  COUNT(*) AS calls,
+  COUNT(*) FILTER (WHERE status_code >= 400) AS http_errors,
+  COUNT(*) FILTER (WHERE error IS NOT NULL)  AS exceptions,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE status_code >= 400 OR error IS NOT NULL)
+              / NULLIF(COUNT(*), 0), 2) AS error_pct
+FROM mcp_activity
+WHERE tool_name IS NOT NULL
+  AND ts >= NOW() - INTERVAL '7 days'
+GROUP BY 1
+ORDER BY calls DESC;
+```
+
+### Rate-limited IPs (potential abuse)
+```sql
+SELECT
+  client_ip,
+  cf_country,
+  COUNT(*) AS rate_limited_hits,
+  MIN(ts) AS first_429,
+  MAX(ts) AS last_429
+FROM mcp_activity
+WHERE status_code = 429
+  AND ts >= NOW() - INTERVAL '7 days'
+GROUP BY 1, 2
+HAVING COUNT(*) >= 5
+ORDER BY rate_limited_hits DESC;
+```
+
+### Session-level analytics — average session length & calls per session
+```sql
+WITH sessions AS (
+  SELECT
+    session_id,
+    client_ip,
+    cf_country,
+    MIN(ts) AS started,
+    MAX(ts) AS ended,
+    COUNT(*) AS calls
+  FROM mcp_activity
+  WHERE session_id IS NOT NULL
+    AND ts >= NOW() - INTERVAL '7 days'
+  GROUP BY 1, 2, 3
+)
+SELECT
+  COUNT(*) AS sessions,
+  ROUND(AVG(EXTRACT(EPOCH FROM (ended - started))))::int AS avg_seconds,
+  ROUND(AVG(calls), 1) AS avg_calls_per_session,
+  PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY calls) AS p95_calls
+FROM sessions;
+```
+
+---
+
+## 6. Contact
+
+- **MCP server owner:** Dulith — `dulith@gmail.com`
+- **Postgres host owner:** Eagle infra
+- **Source code:** `mcp.kapruka.com` (private repo)
+- **Public surface:** `https://mcp.kapruka.com` (landing page lists current tools)
+
+If you need:
+- A new column added to support a specific report → ping the MCP owner
+- A retention policy → both teams should agree on a TTL before adding any DELETE job
+- More throughput / reduced sampling → tell us; right now we log 100% of requests
+
+
+
+================================================
+FILE: scripts/explore_api.py
+================================================
+#!/usr/bin/env python3
+"""Quick API exploration script — run this to understand Kapruka's response shapes."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import os
+
+import httpx
+
+BASE_URL = os.environ.get("KAPRUKA_API_BASE_URL", "https://www.kapruka.com")
+TOKEN = os.environ.get("KAPRUKA_API_KEY")
+if not TOKEN:
+    sys.exit("KAPRUKA_API_KEY env var required (get the value from .env or your password manager)")
+JSP = "/tools/commerce_phase1.jsp"
+
+HEADERS = {
+    "Authorization": f"Bearer {TOKEN}",
+    "Accept": "application/json",
+}
+
+
+OUT = open(Path(__file__).parent / "api_responses.json", "w", encoding="utf-8")
+
+def pp(label: str, data: object) -> None:
+    print(f"\n{'='*60}")
+    print(f"  {label}")
+    print('='*60)
+    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    # write to file (full fidelity) and stdout (ascii-safe for Windows console)
+    OUT.write(f"\n# {label}\n{payload}\n")
+    OUT.flush()
+    safe = payload.encode("ascii", "replace").decode("ascii")
+    print(safe)
+
+
+async def explore(client: httpx.AsyncClient) -> None:
+    async def get(params: dict) -> object:
+        r = await client.get(BASE_URL + JSP, params=params, headers=HEADERS, timeout=15)
+        print(f"  HTTP {r.status_code}  ({r.elapsed.total_seconds():.2f}s)")
+        try:
+            return r.json()
+        except Exception:
+            return {"_raw": r.text[:2000]}
+
+    # ── 1. Product basic
+    print("\n>>> product (basic)")
+    data = await get({"endpoint": "product", "product_id": "cake00ka002034", "currency": "LKR"})
+    pp("product basic — LKR", data)
+
+    # ── 2. Product with type=specialgifts
+    print("\n>>> product (type=specialgifts, USD)")
+    data = await get({"endpoint": "product", "product_id": "cake00ka002034", "type": "specialgifts", "currency": "USD"})
+    pp("product with type=specialgifts, USD", data)
+
+    # ── 3. Search — broad query
+    print("\n>>> products_search q=cake limit=5")
+    data = await get({"endpoint": "products_search", "q": "cake", "limit": "5", "currency": "LKR"})
+    pp("search: cake / LKR / limit=5", data)
+
+    # ── 4. Search — with category
+    print("\n>>> products_search q=cake category=Birthday limit=5")
+    data = await get({"endpoint": "products_search", "q": "cake", "category": "Birthday", "limit": "5", "currency": "LKR"})
+    pp("search: cake / Birthday / LKR / limit=5", data)
+
+    # ── 5. Search — grab cursor from result 4 and paginate
+    cursor = None
+    if isinstance(data, dict):
+        # common cursor field names
+        for key in ("next_cursor", "cursor", "nextCursor", "next_page", "nextPage"):
+            if data.get(key):
+                cursor = data[key]
+                break
+    if cursor:
+        print(f"\n>>> products_search — page 2 using cursor={cursor}")
+        data = await get({"endpoint": "products_search", "q": "cake", "category": "Birthday", "limit": "5", "cursor": cursor, "currency": "LKR"})
+        pp("search: page 2", data)
+    else:
+        print("\n  (no cursor found in search response — skipping pagination test)")
+
+    # ── 6. Search — different queries to see variety
+    for q in ["flowers", "chocolate", "tea"]:
+        print(f"\n>>> products_search q={q} limit=3")
+        data = await get({"endpoint": "products_search", "q": q, "limit": "3", "currency": "LKR"})
+        pp(f"search: {q}", data)
+
+    # ── 7. Categories — root
+    print("\n>>> categories (root)")
+    data = await get({"endpoint": "categories"})
+    pp("categories root", data)
+
+    # ── 8. Categories — try to find a real parent_id from result
+    parent_id = None
+    if isinstance(data, dict):
+        items = data.get("categories") or data.get("items") or data.get("data") or []
+        if isinstance(items, list) and items:
+            first = items[0]
+            if isinstance(first, dict):
+                for key in ("id", "category_id", "categoryId", "cat_id"):
+                    if first.get(key):
+                        parent_id = str(first[key])
+                        break
+
+    if parent_id:
+        print(f"\n>>> categories parent_id={parent_id} depth=2 include_empty=true")
+        data = await get({"endpoint": "categories", "parent_id": parent_id, "depth": "2", "include_empty": "true"})
+        pp(f"categories under parent {parent_id}", data)
+    else:
+        print(f"\n>>> categories parent_id=cat_12 depth=3 (from collection example)")
+        data = await get({"endpoint": "categories", "parent_id": "cat_12", "depth": "3", "include_empty": "true"})
+        pp("categories under cat_12", data)
+
+    # ── 9. Search with USD to compare currency fields
+    print("\n>>> products_search q=flowers limit=3 currency=USD")
+    data = await get({"endpoint": "products_search", "q": "flowers", "limit": "3", "currency": "USD"})
+    pp("search: flowers / USD", data)
+
+    # ── 10. Try a different product_id to see if structure varies
+    print("\n>>> product — try a flower product if we found one")
+    product_id = None
+    if isinstance(data, dict):
+        items = data.get("products") or data.get("items") or data.get("results") or data.get("data") or []
+        if isinstance(items, list) and items:
+            first = items[0]
+            if isinstance(first, dict):
+                for key in ("product_id", "id", "productId", "sku"):
+                    if first.get(key):
+                        product_id = str(first[key])
+                        break
+    if product_id and product_id != "cake00ka002034":
+        data = await get({"endpoint": "product", "product_id": product_id, "currency": "LKR"})
+        pp(f"product detail for {product_id}", data)
+    else:
+        print("  (skipped — no new product_id found)")
+
+
+async def main() -> None:
+    print(f"Exploring Kapruka API at {BASE_URL}{JSP}")
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        await explore(client)
+    print("\n\nDone.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+
+
+================================================
+FILE: scripts/publish-registry.sh
+================================================
+#!/usr/bin/env bash
+# Publish (or update) the Kapruka MCP server entry on the official MCP Registry.
+#
+# Prereqs (one-time):
+#   1. mcp-publisher CLI installed (https://github.com/modelcontextprotocol/registry/releases)
+#   2. Ed25519 keypair at $MCP_PUBLISHER_KEY (default: ~/kapruka-mcp-publisher.key.pem)
+#   3. Matching `v=MCPv1; k=ed25519; p=<public-key>` TXT record live at the apex of
+#      $MCP_PUBLISHER_DOMAIN (default: kapruka.com)
+#   4. server.json at the repo root with a bumped `version` since the last publish.
+#
+# Usage:
+#   scripts/publish-registry.sh
+#
+# Override defaults via env vars:
+#   MCP_PUBLISHER_BIN     path to mcp-publisher binary
+#   MCP_PUBLISHER_KEY     path to Ed25519 .pem private key
+#   MCP_PUBLISHER_DOMAIN  domain whose TXT record holds the public key
+
+set -euo pipefail
+
+# ── Resolve binary ────────────────────────────────────────────────────────────
+DEFAULT_BIN_CANDIDATES=(
+    "${MCP_PUBLISHER_BIN:-}"
+    "$(command -v mcp-publisher 2>/dev/null || true)"
+    "$HOME/bin/mcp-publisher/mcp-publisher.exe"
+    "$HOME/bin/mcp-publisher/mcp-publisher"
+    "/c/Users/${USER:-${USERNAME:-}}/bin/mcp-publisher/mcp-publisher.exe"
+)
+BIN=""
+for c in "${DEFAULT_BIN_CANDIDATES[@]}"; do
+    if [[ -n "$c" && -x "$c" ]]; then BIN="$c"; break; fi
+done
+if [[ -z "$BIN" ]]; then
+    echo "ERROR: mcp-publisher binary not found. Set MCP_PUBLISHER_BIN or install it." >&2
+    echo "  https://github.com/modelcontextprotocol/registry/releases" >&2
+    exit 1
+fi
+
+# ── Resolve key path ──────────────────────────────────────────────────────────
+KEY_PATH="${MCP_PUBLISHER_KEY:-$HOME/kapruka-mcp-publisher.key.pem}"
+if [[ ! -r "$KEY_PATH" ]]; then
+    echo "ERROR: private key not readable at $KEY_PATH" >&2
+    echo "  Set MCP_PUBLISHER_KEY to override the default location." >&2
+    exit 1
+fi
+
+DOMAIN="${MCP_PUBLISHER_DOMAIN:-kapruka.com}"
+
+# ── Locate server.json + sanity-check version sync ────────────────────────────
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+if [[ ! -f server.json ]]; then
+    echo "ERROR: server.json not found at $REPO_ROOT/server.json" >&2
+    exit 1
+fi
+
+JSON_VERSION="$(python -c "import json,sys; print(json.load(open('server.json'))['version'])")"
+PYPROJECT_VERSION="$(python -c "import re,sys; m=re.search(r'^version\s*=\s*\"([^\"]+)\"', open('pyproject.toml').read(), re.M); print(m.group(1) if m else '')")"
+
+if [[ -n "$PYPROJECT_VERSION" && "$JSON_VERSION" != "$PYPROJECT_VERSION" ]]; then
+    echo "WARN: server.json version ($JSON_VERSION) != pyproject.toml version ($PYPROJECT_VERSION)" >&2
+    echo "      Bump them together so package + registry stay aligned." >&2
+fi
+
+# ── Authenticate ──────────────────────────────────────────────────────────────
+echo "── Authenticating against $DOMAIN via DNS ──"
+PRIVATE_KEY="$(openssl pkey -in "$KEY_PATH" -noout -text \
+                 | grep -A3 'priv:' | tail -n +2 | tr -d ' :\n')"
+"$BIN" login dns --domain "$DOMAIN" --private-key "$PRIVATE_KEY"
+
+# ── Publish ───────────────────────────────────────────────────────────────────
+echo
+echo "── Publishing $REPO_ROOT/server.json (version $JSON_VERSION) ──"
+"$BIN" publish
+
+# ── Verify ────────────────────────────────────────────────────────────────────
+echo
+echo "── Verifying via registry API ──"
+SERVER_NAME="$(python -c "import json,sys; print(json.load(open('server.json'))['name'])")"
+ENCODED_NAME="$(python -c "import urllib.parse,sys; print(urllib.parse.quote('$SERVER_NAME', safe=''))")"
+PYTHONIOENCODING=utf-8 curl -sf "https://registry.modelcontextprotocol.io/v0/servers?search=$ENCODED_NAME" \
+    | PYTHONIOENCODING=utf-8 python -c "
+import json, sys
+data = json.load(sys.stdin)
+servers = data.get('servers', [])
+if not servers:
+    print('  [!] Server not found on registry yet -- try again in 30s')
+    sys.exit(1)
+for s in servers:
+    srv = s['server']
+    meta = s['_meta']['io.modelcontextprotocol.registry/official']
+    flag = ' (latest)' if meta.get('isLatest') else ''
+    print(f\"  [OK] {srv['name']} {srv['version']}{flag} -- {meta['status']}, published {meta['publishedAt']}\")
+"
+
+
+
+================================================
+FILE: scripts/setup_activity_table.py
+================================================
+"""One-shot DDL: creates the mcp_activity table on Eagle Postgres.
+
+Run with eagle_root credentials. Idempotent — safe to re-run.
+"""
+
+import os
+import sys
+
+import psycopg2
+
+DDL = """
+CREATE TABLE IF NOT EXISTS mcp_activity (
+    id              BIGSERIAL PRIMARY KEY,
+    ts              TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    client_ip       INET,
+    user_agent      TEXT,
+    session_id      TEXT,
+    mcp_method      TEXT,                  -- e.g. 'tools/call', 'tools/list', 'initialize'
+    tool_name       TEXT,                  -- populated when method = 'tools/call'
+    tool_args       JSONB,                 -- arguments passed to the tool
+    status_code     INT,                   -- HTTP status returned to client
+    latency_ms      INT,
+    error           TEXT,                  -- non-null when something went wrong
+    request_bytes   INT,
+    response_bytes  INT,
+    forwarded_for   TEXT,                  -- raw X-Forwarded-For chain, for diagnostics
+    cf_ray          TEXT,                  -- Cloudflare ray ID if present
+    cf_country      TEXT                   -- CF-IPCountry header
+);
+
+-- Reporting indexes
+CREATE INDEX IF NOT EXISTS mcp_activity_ts_idx           ON mcp_activity (ts DESC);
+CREATE INDEX IF NOT EXISTS mcp_activity_client_ip_idx    ON mcp_activity (client_ip);
+CREATE INDEX IF NOT EXISTS mcp_activity_tool_ts_idx      ON mcp_activity (tool_name, ts DESC) WHERE tool_name IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mcp_activity_session_idx      ON mcp_activity (session_id) WHERE session_id IS NOT NULL;
+
+COMMENT ON TABLE mcp_activity IS
+    'Per-request activity log for the Kapruka MCP server. Append-only, used for usage analytics.';
+
+-- Grants for the runtime user
+GRANT USAGE  ON SCHEMA public                TO eagle_app;
+GRANT INSERT ON mcp_activity                 TO eagle_app;
+GRANT USAGE  ON SEQUENCE mcp_activity_id_seq TO eagle_app;
+"""
+
+
+def main() -> None:
+    pwd = os.environ.get("EAGLE_ROOT_PASSWORD")
+    if not pwd:
+        print("Set EAGLE_ROOT_PASSWORD env var first.", file=sys.stderr)
+        sys.exit(1)
+
+    conn = psycopg2.connect(
+        host="23.111.183.104",
+        port=5432,
+        dbname="eagle",
+        user="eagle_root",
+        password=pwd,
+        connect_timeout=10,
+    )
+    conn.autocommit = True
+    with conn, conn.cursor() as cur:
+        cur.execute(DDL)
+        cur.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_name = 'mcp_activity' ORDER BY ordinal_position"
+        )
+        cols = cur.fetchall()
+        print(f"mcp_activity columns ({len(cols)}):")
+        for name, dtype in cols:
+            print(f"  - {name:<16} {dtype}")
+        cur.execute("SELECT COUNT(*) FROM mcp_activity")
+        print(f"\nrow count: {cur.fetchone()[0]}")
+    print("\n✓ DDL applied successfully.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+================================================
+FILE: scripts/smoke_test.py
+================================================
+#!/usr/bin/env python3
+"""Live smoke test — calls the real MCP tools against the live API."""
+import asyncio
+import os
+import sys
+
+os.environ.setdefault("KAPRUKA_API_BASE_URL", "https://www.kapruka.com")
+if not os.environ.get("KAPRUKA_API_KEY"):
+    sys.exit("KAPRUKA_API_KEY env var required (get the value from .env or your password manager)")
+
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent.parent))
+
+from src.tools.products import GetProductInput, SearchProductsInput, kapruka_get_product, kapruka_search_products
+from src.tools.categories import ListCategoriesInput, kapruka_list_categories
+
+
+async def main() -> None:
+    print("=== kapruka_get_product ===")
+    result = await kapruka_get_product(GetProductInput(product_id="cake00ka002034", currency="LKR"))
+    print(result)
+
+    print("\n=== kapruka_get_product (USD) ===")
+    result = await kapruka_get_product(GetProductInput(product_id="cake00ka002034", currency="USD"))
+    print(result)
+
+    print("\n=== kapruka_search_products (cakes/birthday) ===")
+    result = await kapruka_search_products(SearchProductsInput(q="cake", category="Birthday", limit=5))
+    print(result)
+
+    print("\n=== kapruka_search_products (pagination) ===")
+    r1 = await kapruka_search_products(SearchProductsInput(q="flowers", limit=3, response_format="json"))
+    import json
+    data = json.loads(r1)
+    cursor = data.get("next_cursor")
+    print(f"Page 1 — {len(data['results'])} results, next_cursor={cursor}")
+    if cursor:
+        r2 = await kapruka_search_products(SearchProductsInput(q="flowers", limit=3, cursor=cursor))
+        print("Page 2:")
+        print(r2)
+
+    print("\n=== kapruka_list_categories (root, depth=1) ===")
+    result = await kapruka_list_categories(ListCategoriesInput(depth=1))
+    print(result)
+
+    print("\n=== kapruka_list_categories (flat) ===")
+    result = await kapruka_list_categories(ListCategoriesInput(depth=1, flat=True, parent_id="cat_1"))
+    print(result)
+
+    print("\n=== CATSYM stub guard ===")
+    result = await kapruka_get_product(GetProductInput(product_id="CATSYM00230"))
+    print(result)
+
+    print("\nSmoke tests passed.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+
+
+================================================
+FILE: src/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: src/activity_log.py
+================================================
+"""Activity logging for the Kapruka MCP server.
+
+Per-request append to the `mcp_activity` table on the Eagle Postgres instance.
+Logging is fire-and-forget — a bounded asyncio queue drained by a single
+background task. If Postgres goes away, MCP requests still serve normally;
+queued entries are dropped after the queue fills.
+
+The ASGI middleware sniffs the JSON-RPC request body to extract MCP method
+and tool name + arguments. Tool arguments are truncated to 4 KiB.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import ssl
+import time
+from typing import Any, Optional
+
+import asyncpg
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
+
+# tool_args text is cast to jsonb in SQL so we can pass the raw JSON string.
+_INSERT_SQL = """
+INSERT INTO mcp_activity (
+    client_ip, user_agent, session_id, mcp_method, tool_name, tool_args,
+    status_code, latency_ms, error, request_bytes, response_bytes,
+    forwarded_for, cf_ray, cf_country
+) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14)
+"""
+
+_TRUNCATE_ARGS_BYTES = 4096
+_QUEUE_MAX = 2000
+
+
+# ── Logger / queue / worker ──────────────────────────────────────────────────
+
+
+class ActivityLogger:
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+        self._pool: Optional[asyncpg.Pool] = None
+        self._queue: Optional[asyncio.Queue[dict]] = None
+        self._worker: Optional[asyncio.Task] = None
+        self._init_lock: Optional[asyncio.Lock] = None
+        self._init_done = False
+        self._dropped = 0
+
+    async def ensure_started(self) -> None:
+        """Lazy-init the pool + worker on first use. Idempotent.
+
+        We don't hook ASGI lifespan because some Starlette/FastMCP wrappers
+        expose lifespan only via a context manager and rebuffing event
+        handlers fails. Init-on-first-request is simple and correct.
+        """
+        if self._init_done:
+            return
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
+        async with self._init_lock:
+            if self._init_done:
+                return
+            try:
+                # Eagle's Postgres requires TLS but presents no client cert.
+                # asyncpg's built-in ssl="require" still pokes default cert
+                # paths under the deploy user's home and trips on permission
+                # errors, so we build a no-verify SSL context ourselves.
+                sslctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                sslctx.check_hostname = False
+                sslctx.verify_mode = ssl.CERT_NONE
+
+                self._pool = await asyncpg.create_pool(
+                    self._dsn,
+                    min_size=1,
+                    max_size=4,
+                    command_timeout=10,
+                    ssl=sslctx,
+                )
+                self._queue = asyncio.Queue(maxsize=_QUEUE_MAX)
+                self._worker = asyncio.create_task(
+                    self._drain(), name="activity-log-drain"
+                )
+                logger.info("activity_log: pool ready, worker started")
+            except Exception as e:
+                logger.warning("activity_log: init failed (%s) — logging disabled", e)
+                self._pool = None
+                self._queue = None
+            finally:
+                # Mark done either way so we don't hammer a dead DB on every request.
+                self._init_done = True
+
+    def enqueue(self, entry: dict) -> None:
+        if self._queue is None:
+            return
+        try:
+            self._queue.put_nowait(entry)
+        except asyncio.QueueFull:
+            # Drop oldest (likely a DB stall) and push the new one.
+            self._dropped += 1
+            try:
+                self._queue.get_nowait()
+                self._queue.put_nowait(entry)
+            except Exception:
+                pass
+
+    async def _drain(self) -> None:
+        assert self._pool is not None and self._queue is not None
+        while True:
+            entry = await self._queue.get()
+            try:
+                async with self._pool.acquire() as conn:
+                    await conn.execute(
+                        _INSERT_SQL,
+                        entry.get("client_ip"),
+                        entry.get("user_agent"),
+                        entry.get("session_id"),
+                        entry.get("mcp_method"),
+                        entry.get("tool_name"),
+                        entry.get("tool_args"),
+                        entry.get("status_code"),
+                        entry.get("latency_ms"),
+                        entry.get("error"),
+                        entry.get("request_bytes"),
+                        entry.get("response_bytes"),
+                        entry.get("forwarded_for"),
+                        entry.get("cf_ray"),
+                        entry.get("cf_country"),
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # Never crash the worker — log and move on.
+                logger.warning("activity_log: insert failed: %s", e)
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _decode(value: bytes) -> str:
+    return value.decode("latin-1").strip()
+
+
+def _extract_meta(scope: Scope, trusted_proxies: set[str]) -> dict:
+    """Pull IP, UA, MCP session id, CF headers from request scope.
+
+    IP resolution priority:
+      1. CF-Connecting-IP — Cloudflare-set, can't be spoofed through CF
+      2. X-Real-IP — set by Caddy (which already maps CF-Connecting-IP)
+      3. First entry of X-Forwarded-For
+      4. ASGI peer IP (after uvicorn proxy_headers rewriting)
+
+    We accept these even without a trusted-proxy check because the app only
+    listens on 127.0.0.1 — the only thing that can talk to it is local Caddy.
+    """
+    client = scope.get("client") or ("unknown", 0)
+    peer_ip = client[0] if client else "unknown"
+
+    user_agent = session_id = forwarded_for = cf_ray = cf_country = None
+    cf_connecting_ip = real_ip = None
+    for name, value in scope.get("headers") or []:
+        if name == b"user-agent":
+            user_agent = _decode(value)
+        elif name == b"mcp-session-id":
+            session_id = _decode(value)
+        elif name == b"cf-connecting-ip":
+            cf_connecting_ip = _decode(value)
+        elif name == b"x-real-ip":
+            real_ip = _decode(value)
+        elif name == b"x-forwarded-for":
+            forwarded_for = _decode(value)
+        elif name == b"cf-ray":
+            cf_ray = _decode(value)
+        elif name == b"cf-ipcountry":
+            cf_country = _decode(value)
+
+    if cf_connecting_ip:
+        client_ip = cf_connecting_ip
+    elif real_ip:
+        client_ip = real_ip
+    elif forwarded_for:
+        client_ip = forwarded_for.split(",")[0].strip() or peer_ip
+    else:
+        client_ip = peer_ip
+
+    return {
+        "client_ip": client_ip,
+        "user_agent": user_agent,
+        "session_id": session_id,
+        "forwarded_for": forwarded_for,
+        "cf_ray": cf_ray,
+        "cf_country": cf_country,
+    }
+
+
+def _parse_jsonrpc(body: bytes) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Return (mcp_method, tool_name, tool_args_json_str_truncated)."""
+    if not body:
+        return None, None, None
+    try:
+        msg = json.loads(body.decode("utf-8"))
+    except Exception:
+        return None, None, None
+
+    if isinstance(msg, list):
+        return "batch", None, None
+    if not isinstance(msg, dict):
+        return None, None, None
+
+    method = msg.get("method")
+    if not isinstance(method, str):
+        method = None
+
+    tool_name = None
+    tool_args_json: Optional[str] = None
+
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        if isinstance(params, dict):
+            name = params.get("name")
+            if isinstance(name, str):
+                tool_name = name
+            args = params.get("arguments")
+            if args is not None:
+                try:
+                    args_str = json.dumps(args, ensure_ascii=False)
+                    if len(args_str.encode("utf-8")) > _TRUNCATE_ARGS_BYTES:
+                        tool_args_json = json.dumps(
+                            {"_truncated": True, "preview": args_str[:1000]}
+                        )
+                    else:
+                        tool_args_json = args_str
+                except Exception:
+                    pass
+
+    return method, tool_name, tool_args_json
+
+
+# ── Middleware ───────────────────────────────────────────────────────────────
+
+
+class ActivityLogMiddleware:
+    """ASGI middleware that logs each MCP HTTP request asynchronously."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        log: ActivityLogger,
+        trusted_proxies: list[str] | None = None,
+        watched_prefixes: tuple[str, ...] = ("/mcp",),
+    ) -> None:
+        self.app = app
+        self.log = log
+        self.trusted_proxies = set(trusted_proxies or ["127.0.0.1", "::1"])
+        self.watched_prefixes = watched_prefixes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if not any(path.startswith(p) for p in self.watched_prefixes):
+            await self.app(scope, receive, send)
+            return
+
+        # Best-effort lazy init of the pool. If the DB is unreachable we
+        # mark init as done and silently skip future logging.
+        await self.log.ensure_started()
+
+        meta = _extract_meta(scope, self.trusted_proxies)
+        start = time.monotonic()
+
+        body_chunks: list[bytes] = []
+
+        async def wrapped_receive() -> Message:
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                chunk = msg.get("body") or b""
+                if chunk:
+                    body_chunks.append(chunk)
+            return msg
+
+        status_code = 0
+        response_bytes = 0
+
+        async def wrapped_send(message: Message) -> None:
+            nonlocal status_code, response_bytes
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status_code = int(message.get("status", 0))
+            elif mtype == "http.response.body":
+                response_bytes += len(message.get("body") or b"")
+            await send(message)
+
+        error_msg: Optional[str] = None
+        try:
+            await self.app(scope, wrapped_receive, wrapped_send)
+        except Exception as e:
+            error_msg = f"{type(e).__name__}: {str(e)[:500]}"
+            raise
+        finally:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            request_body = b"".join(body_chunks)
+            mcp_method, tool_name, tool_args = _parse_jsonrpc(request_body)
+
+            self.log.enqueue(
+                {
+                    **meta,
+                    "mcp_method": mcp_method,
+                    "tool_name": tool_name,
+                    "tool_args": tool_args,
+                    "status_code": status_code,
+                    "latency_ms": latency_ms,
+                    "error": error_msg,
+                    "request_bytes": len(request_body),
+                    "response_bytes": response_bytes,
+                }
+            )
+
+
+
+================================================
+FILE: src/cache.py
+================================================
+"""Shared in-process TTL cache used by the API client.
+
+Single instance, bounded size (LRU-evicted on overflow), per-entry TTL.
+Suitable for a single-process MCP server. Move to Redis if we ever scale
+horizontally.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections import OrderedDict
+from threading import Lock
+from typing import Any
+
+
+class TTLCache:
+    def __init__(self, max_entries: int = 2000) -> None:
+        self._max = max_entries
+        self._store: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._lock = Lock()
+        self._hits = 0
+        self._misses = 0
+
+    def get(self, key: str) -> Any | None:
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            expires_at, value = entry
+            if time.monotonic() >= expires_at:
+                self._store.pop(key, None)
+                self._misses += 1
+                return None
+            self._store.move_to_end(key)
+            self._hits += 1
+            return value
+
+    def set(self, key: str, value: Any, ttl_seconds: float) -> None:
+        if ttl_seconds <= 0:
+            return
+        expires_at = time.monotonic() + ttl_seconds
+        with self._lock:
+            self._store[key] = (expires_at, value)
+            self._store.move_to_end(key)
+            while len(self._store) > self._max:
+                self._store.popitem(last=False)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._store),
+                "max": self._max,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+# Bumped from 2000 -> 10000: the public server runs the cache full under
+# Agent Challenge traffic, so a bigger ceiling lifts the hit rate. Override
+# with CACHE_MAX_ENTRIES if needed.
+cache = TTLCache(max_entries=int(os.getenv("CACHE_MAX_ENTRIES", "10000")))
+
+
+
+================================================
+FILE: src/middleware.py
+================================================
+"""Per-IP rate-limit ASGI middleware.
+
+Fixed-window counter keyed on client IP. We sit behind Caddy, which sets
+X-Real-IP — we only trust that header when the request comes from a
+configured trusted proxy IP (defaults to localhost).
+
+Returns 429 with Retry-After + RateLimit-* headers when over the limit.
+Health/readiness paths bypass the limiter.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections import OrderedDict
+from threading import Lock
+from typing import Awaitable, Callable
+
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+_BYPASS_PATHS = {"/health", "/ready"}
+
+
+class _Window:
+    __slots__ = ("count", "reset_at")
+
+    def __init__(self, reset_at: float) -> None:
+        self.count = 0
+        self.reset_at = reset_at
+
+
+class IPRateLimiter:
+    def __init__(self, limit_per_minute: int, max_tracked_ips: int = 50_000) -> None:
+        self._limit = max(1, limit_per_minute)
+        self._window_seconds = 60.0
+        self._max_ips = max_tracked_ips
+        self._windows: OrderedDict[str, _Window] = OrderedDict()
+        self._lock = Lock()
+
+    def check(self, ip: str) -> tuple[bool, int, int]:
+        """Returns (allowed, remaining, reset_in_seconds)."""
+        now = time.monotonic()
+        with self._lock:
+            w = self._windows.get(ip)
+            if w is None or now >= w.reset_at:
+                w = _Window(reset_at=now + self._window_seconds)
+                self._windows[ip] = w
+            else:
+                self._windows.move_to_end(ip)
+
+            allowed = w.count < self._limit
+            if allowed:
+                w.count += 1
+
+            while len(self._windows) > self._max_ips:
+                self._windows.popitem(last=False)
+
+            remaining = max(0, self._limit - w.count)
+            reset_in = max(0, int(w.reset_at - now))
+            return allowed, remaining, reset_in
+
+
+def _client_ip(scope: Scope, trusted_proxies: set[str]) -> str:
+    client = scope.get("client") or ("unknown", 0)
+    peer_ip = client[0] if client else "unknown"
+
+    if peer_ip in trusted_proxies:
+        for name, value in scope.get("headers") or []:
+            if name == b"x-real-ip":
+                return value.decode("latin-1").strip() or peer_ip
+            if name == b"x-forwarded-for":
+                first = value.decode("latin-1").split(",")[0].strip()
+                if first:
+                    return first
+    return peer_ip
+
+
+class RateLimitMiddleware:
+    def __init__(
+        self,
+        app: ASGIApp,
+        limit_per_minute: int,
+        trusted_proxies: list[str] | None = None,
+    ) -> None:
+        self.app = app
+        self.limiter = IPRateLimiter(limit_per_minute)
+        self.trusted_proxies = set(trusted_proxies or ["127.0.0.1", "::1"])
+        self.limit = limit_per_minute
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path in _BYPASS_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        ip = _client_ip(scope, self.trusted_proxies)
+        allowed, remaining, reset_in = self.limiter.check(ip)
+
+        if not allowed:
+            body = json.dumps(
+                {
+                    "error": "rate_limit_exceeded",
+                    "message": (
+                        f"Free tier limit of {self.limit} requests/minute exceeded. "
+                        f"Retry in {reset_in}s."
+                    ),
+                }
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 429,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"retry-after", str(reset_in).encode()),
+                        (b"ratelimit-limit", str(self.limit).encode()),
+                        (b"ratelimit-remaining", b"0"),
+                        (b"ratelimit-reset", str(reset_in).encode()),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                headers.extend(
+                    [
+                        (b"ratelimit-limit", str(self.limit).encode()),
+                        (b"ratelimit-remaining", str(remaining).encode()),
+                        (b"ratelimit-reset", str(reset_in).encode()),
+                    ]
+                )
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+
+================================================
+FILE: src/order_rate_limit.py
+================================================
+"""Per-IP hourly rate-limit middleware for the create_order MCP tool.
+
+Sniffs the JSON-RPC body on POSTs to /mcp; if the call is `tools/call` for
+`kapruka_create_order`, applies a separate hourly per-IP cap on top of the
+global per-minute limiter. Everything else passes through untouched.
+
+Lives in its own middleware (rather than extending RateLimitMiddleware) so the
+two limiters can evolve independently and so we don't have to plumb body-
+sniffing into the existing per-minute path. The body is read once here and
+replayed downstream so ActivityLogMiddleware can still see it.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections import OrderedDict
+from threading import Lock
+
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
+
+_ORDER_TOOL_NAME = "kapruka_create_order"
+_WINDOW_SECONDS = 3600.0
+
+
+class _Window:
+    __slots__ = ("count", "reset_at")
+
+    def __init__(self, reset_at: float) -> None:
+        self.count = 0
+        self.reset_at = reset_at
+
+
+class _HourlyIPLimiter:
+    def __init__(self, limit: int, max_ips: int = 50_000) -> None:
+        self._limit = max(1, limit)
+        self._max_ips = max_ips
+        self._windows: OrderedDict[str, _Window] = OrderedDict()
+        self._lock = Lock()
+
+    def check(self, ip: str) -> tuple[bool, int, int]:
+        """Returns (allowed, remaining, reset_in_seconds)."""
+        now = time.monotonic()
+        with self._lock:
+            w = self._windows.get(ip)
+            if w is None or now >= w.reset_at:
+                w = _Window(reset_at=now + _WINDOW_SECONDS)
+                self._windows[ip] = w
+            else:
+                self._windows.move_to_end(ip)
+
+            allowed = w.count < self._limit
+            if allowed:
+                w.count += 1
+
+            while len(self._windows) > self._max_ips:
+                self._windows.popitem(last=False)
+
+            remaining = max(0, self._limit - w.count)
+            reset_in = max(0, int(w.reset_at - now))
+            return allowed, remaining, reset_in
+
+
+def _decode(value: bytes) -> str:
+    return value.decode("latin-1").strip()
+
+
+def _client_ip(scope: Scope) -> str:
+    """Mirrors activity_log: CF-Connecting-IP > X-Real-IP > XFF > peer.
+
+    The MCP app only listens on 127.0.0.1, so any of these headers were set by
+    local Caddy and can be trusted without a per-proxy check.
+    """
+    client = scope.get("client") or ("unknown", 0)
+    peer_ip = client[0] if client else "unknown"
+
+    cf_ip = real_ip = xff = None
+    for name, value in scope.get("headers") or []:
+        if name == b"cf-connecting-ip":
+            cf_ip = _decode(value)
+        elif name == b"x-real-ip":
+            real_ip = _decode(value)
+        elif name == b"x-forwarded-for":
+            xff = _decode(value)
+    if cf_ip:
+        return cf_ip
+    if real_ip:
+        return real_ip
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return peer_ip
+
+
+def _is_order_call(body: bytes) -> bool:
+    if not body:
+        return False
+    try:
+        msg = json.loads(body.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(msg, dict):
+        return False
+    if msg.get("method") != "tools/call":
+        return False
+    params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        return False
+    return params.get("name") == _ORDER_TOOL_NAME
+
+
+class OrderRateLimitMiddleware:
+    """Hourly per-IP cap on the create_order MCP tool."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        limit_per_hour: int,
+        watched_prefixes: tuple[str, ...] = ("/mcp",),
+    ) -> None:
+        self.app = app
+        self.limiter = _HourlyIPLimiter(limit_per_hour)
+        self.limit = limit_per_hour
+        self.watched_prefixes = watched_prefixes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if not any(path.startswith(p) for p in self.watched_prefixes):
+            await self.app(scope, receive, send)
+            return
+
+        # Slurp the body so we can peek at the JSON-RPC envelope.
+        chunks: list[bytes] = []
+        more = True
+        while more:
+            msg = await receive()
+            mtype = msg.get("type")
+            if mtype == "http.request":
+                chunk = msg.get("body") or b""
+                if chunk:
+                    chunks.append(chunk)
+                more = msg.get("more_body", False)
+            else:
+                more = False
+                if mtype == "http.disconnect":
+                    return
+        body = b"".join(chunks)
+
+        if _is_order_call(body):
+            ip = _client_ip(scope)
+            allowed, remaining, reset_in = self.limiter.check(ip)
+            if not allowed:
+                logger.info("order_rate_limit: blocked ip=%s reset_in=%ds", ip, reset_in)
+                payload = json.dumps(
+                    {
+                        "error": "order_rate_limit_exceeded",
+                        "message": (
+                            f"Free tier order limit of {self.limit}/hour per IP exceeded. "
+                            f"Try again in {reset_in}s."
+                        ),
+                    }
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 429,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"retry-after", str(reset_in).encode()),
+                            (b"ratelimit-limit", str(self.limit).encode()),
+                            (b"ratelimit-remaining", b"0"),
+                            (b"ratelimit-reset", str(reset_in).encode()),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": payload})
+                return
+
+        # Replay the captured body to the downstream app.
+        replayed = False
+
+        async def replay_receive() -> Message:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+
+================================================
+FILE: src/server.py
+================================================
+"""
+Kapruka MCP Server
+
+Exposes the Kapruka.com REST API as MCP tools for LLMs and third-party clients.
+Transport: streamable HTTP, fronted by Caddy at https://mcp.kapruka.com.
+"""
+
+import logging
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.streamable_http_manager import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse
+from starlette.routing import Route
+
+from src.activity_log import ActivityLogger, ActivityLogMiddleware
+from src.cache import cache
+from src.config.settings import settings
+from src.middleware import RateLimitMiddleware
+from src.order_rate_limit import OrderRateLimitMiddleware
+from src.well_known import well_known_mcp, well_known_mcp_options
+
+_STATIC_DIR = Path(__file__).parent / "static"
+_LANDING_HTML = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+mcp = FastMCP(
+    "kapruka_mcp",
+    instructions=(
+        "You are connected to the Kapruka MCP server, which provides read-only access "
+        "to Kapruka.com — Sri Lanka's largest e-commerce platform. Use the available "
+        "tools to search products, browse categories, and look up product details. "
+        "This is a free public tier; treat results as cached for up to 30 minutes."
+    ),
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=settings.enable_dns_rebinding_protection,
+        allowed_hosts=settings.public_hosts,
+        allowed_origins=settings.public_origins,
+    ),
+)
+
+# ── Tool modules: importing them registers their @mcp.tool decorators.
+from src.tools import categories, delivery, orders, products  # noqa: F401, E402
+
+
+async def _landing(_request: Request) -> HTMLResponse:
+    return HTMLResponse(_LANDING_HTML)
+
+
+async def _health(_request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
+async def _stats(_request: Request) -> JSONResponse:
+    return JSONResponse({"cache": cache.stats()})
+
+
+def build_app() -> Starlette:
+    """Compose the MCP Starlette app with our health routes + middleware."""
+    app: Starlette = mcp.streamable_http_app()
+
+    app.router.routes.insert(0, Route("/", _landing, methods=["GET"]))
+    app.router.routes.insert(1, Route("/health", _health, methods=["GET"]))
+    app.router.routes.insert(2, Route("/stats", _stats, methods=["GET"]))
+    app.router.routes.insert(3, Route("/.well-known/mcp.json", well_known_mcp, methods=["GET"]))
+    app.router.routes.insert(4, Route("/.well-known/mcp.json", well_known_mcp_options, methods=["OPTIONS"]))
+
+    # ── Activity logging (optional — disabled when ACTIVITY_DB_URL unset).
+    # The middleware lazy-inits the pool on first request, so no lifespan plumbing.
+    if settings.activity_db_url:
+        activity_log = ActivityLogger(settings.activity_db_url)
+        app.add_middleware(
+            ActivityLogMiddleware,
+            log=activity_log,
+            trusted_proxies=settings.trusted_proxies,
+        )
+        logger.info("Activity logging: enabled (Postgres, lazy init)")
+    else:
+        logger.info("Activity logging: disabled (ACTIVITY_DB_URL not set)")
+
+    if settings.rate_limit_enabled:
+        app.add_middleware(
+            RateLimitMiddleware,
+            limit_per_minute=settings.rate_limit_per_minute,
+            trusted_proxies=settings.trusted_proxies,
+        )
+        logger.info(
+            "Rate limit: %d req/min per IP (trusted proxies: %s)",
+            settings.rate_limit_per_minute,
+            settings.trusted_proxies,
+        )
+        # add_middleware wraps outermost-last, so this sits in front of the
+        # per-minute limiter and runs first on every /mcp request.
+        app.add_middleware(
+            OrderRateLimitMiddleware,
+            limit_per_hour=settings.order_rate_limit_per_hour,
+        )
+        logger.info(
+            "Order rate limit: %d/hour per IP for kapruka_create_order",
+            settings.order_rate_limit_per_hour,
+        )
+    else:
+        logger.warning("Rate limit DISABLED")
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    logger.info(
+        "Starting Kapruka MCP server on %s:%s", settings.mcp_host, settings.mcp_port
+    )
+    uvicorn.run(
+        build_app(),
+        host=settings.mcp_host,
+        port=settings.mcp_port,
+        log_level=settings.log_level.lower(),
+        access_log=False,
+        proxy_headers=True,
+        forwarded_allow_ips=",".join(settings.trusted_proxies),
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+================================================
+FILE: src/well_known.py
+================================================
+"""Static `/.well-known/mcp.json` endpoint for MCP discovery.
+
+Served at:
+  https://mcp.kapruka.com/.well-known/mcp.json
+
+Third-party MCP-aware clients and registries probe this URL to discover the
+server's transport, authentication mode, and tool list without having to
+initialise an MCP session first.
+"""
+
+from __future__ import annotations
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+# Static manifest. Bumped manually when tools / endpoints change.
+WELL_KNOWN_MCP: dict = {
+    "mcp_version": "1.0",
+    "name": "Kapruka MCP",
+    "description": (
+        "Free public MCP server for Kapruka.com — Sri Lanka's largest "
+        "e-commerce platform. Product, category, delivery and guest-checkout "
+        "order tools."
+    ),
+    "provider": {
+        "name": "Kapruka Holdings PLC",
+        "url": "https://www.kapruka.com/",
+        "contact": "hello@kapruka.com",
+    },
+    "endpoints": {
+        "streamable_http": "https://mcp.kapruka.com/mcp",
+    },
+    "transports": ["streamable-http"],
+    "authentication": {"type": "none"},
+    "capabilities": {
+        "tools": [
+            {
+                "name": "kapruka_search_products",
+                "description": (
+                    "Search the Kapruka catalog by keyword with optional category, "
+                    "price range, stock, and sort filters."
+                ),
+            },
+            {
+                "name": "kapruka_get_product",
+                "description": (
+                    "Fetch full details for a single product by ID — name, price, "
+                    "stock, variants, images, shipping, and a direct URL."
+                ),
+            },
+            {
+                "name": "kapruka_list_categories",
+                "description": (
+                    "List Kapruka's top-level product categories with browse URLs."
+                ),
+            },
+            {
+                "name": "kapruka_list_delivery_cities",
+                "description": (
+                    "Search Kapruka's Sri Lanka delivery network by canonical name "
+                    "or vernacular alias."
+                ),
+            },
+            {
+                "name": "kapruka_check_delivery",
+                "description": (
+                    "Check whether an order can be delivered to a city on a given "
+                    "date and at what flat LKR rate."
+                ),
+            },
+            {
+                "name": "kapruka_create_order",
+                "description": (
+                    "Create a guest-checkout order and return a click-to-pay URL. "
+                    "No Kapruka account required; prices locked for 60 minutes."
+                ),
+            },
+            {
+                "name": "kapruka_track_order",
+                "description": (
+                    "Look up status, recipient, items, and delivery progress for a "
+                    "Kapruka order by order number."
+                ),
+            },
+        ]
+    },
+    "rate_limits": {
+        "per_ip": "60 requests per minute",
+        "per_ip_orders": "30 create_order calls per hour",
+    },
+    "documentation": "https://mcp.kapruka.com/",
+}
+
+
+_COMMON_HEADERS = {
+    "Cache-Control": "max-age=3600",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+async def well_known_mcp(_request: Request) -> JSONResponse:
+    """GET handler — returns the static manifest as JSON."""
+    return JSONResponse(WELL_KNOWN_MCP, headers=_COMMON_HEADERS)
+
+
+async def well_known_mcp_options(_request: Request) -> Response:
+    """OPTIONS handler — CORS preflight."""
+    return Response(status_code=204, headers=_COMMON_HEADERS)
+
+
+
+================================================
+FILE: src/api/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: src/api/client.py
+================================================
+"""Async HTTP client for the Kapruka REST API."""
+
+import hashlib
+import json
+import logging
+import re
+from typing import Any, Optional
+
+import httpx
+
+from src.cache import cache
+from src.config.settings import settings
+
+logger = logging.getLogger(__name__)
+
+_JSP_PATH = "/tools/commerce_phase1.jsp"
+
+# Per-endpoint cache TTLs (seconds). 0 = uncached.
+_TTL_BY_ENDPOINT: dict[str, float] = {
+    "categories": 1800.0,        # 30 min — change rarely
+    "product": 600.0,            # 10 min — price/stock can change
+    "products_search": 300.0,    # 5 min — new products appear
+    "product_related": 3600.0,   # 1 hour — recommendations stable
+    "delivery_cities": 86400.0,  # 24 hours — change rarely
+    "delivery_rates": 21600.0,   # 6 hours — change seasonally
+    # delivery_check is uncached: response embeds "now" and depends on real-time clock
+    # Short window: customers re-poll order status frequently; 30s feels live
+    # while still deduping back-to-back calls from the same chat agent.
+    "order_tracking": 30.0,
+}
+
+
+class KaprukaAPIError(Exception):
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _try_parse_error_envelope(response: httpx.Response) -> Optional[str]:
+    """Return a formatted message if the response body matches Kapruka's
+    standard {"error": {"code", "message", "details"}} envelope; else None."""
+    try:
+        payload = response.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    err = payload.get("error")
+    if not isinstance(err, dict):
+        return None
+    code = err.get("code") or "unknown_error"
+    msg = err.get("message") or ""
+    return f"Error ({code}): {msg}".rstrip(": ").rstrip()
+
+
+def handle_api_error(e: Exception) -> str:
+    """Return a human-readable, actionable error string for any exception.
+
+    For 4xx responses, prefers Kapruka's structured error envelope when present
+    (e.g. create_order returns {"error": {"code": "city_not_deliverable", ...}}).
+    """
+    if isinstance(e, httpx.HTTPStatusError):
+        code = e.response.status_code
+        envelope = _try_parse_error_envelope(e.response) if 400 <= code < 500 else None
+        if envelope:
+            return envelope
+        if code == 400:
+            return f"Error: Bad request — {e.response.text[:200]}. Check your input parameters."
+        if code == 401:
+            return "Error: Unauthorized. Check that KAPRUKA_API_KEY is set correctly."
+        if code == 403:
+            return "Error: Forbidden. Your API key does not have access to this resource."
+        if code == 404:
+            return "Error: Resource not found. Verify the product_id or category ID is correct."
+        if code == 409:
+            return f"Error: Conflict — {e.response.text[:200]}."
+        if code == 422:
+            return f"Error: Validation failed — {e.response.text[:300]}."
+        if code == 429:
+            return "Error: Rate limit exceeded. Wait a moment before retrying."
+        if code >= 500:
+            return f"Error: Kapruka API server error (HTTP {code}). Try again later."
+        return f"Error: API request failed with HTTP {code}."
+    if isinstance(e, httpx.TimeoutException):
+        return "Error: Request timed out. The Kapruka API may be slow — try again."
+    if isinstance(e, httpx.ConnectError):
+        return f"Error: Could not connect to Kapruka API at {settings.api_base_url}. Is the server running?"
+    return f"Error: Unexpected error — {type(e).__name__}: {e}"
+
+
+def _parse_response(response: httpx.Response) -> dict[str, Any]:
+    """
+    Parse API response, handling the known backend bug where some USD prices
+    are serialised as `"amount": US$none` (invalid JSON).
+    Falls back to stripping the bad token and re-parsing.
+    """
+    try:
+        return response.json()
+    except Exception:
+        text = response.text
+        fixed = re.sub(r':\s*US\$none\b', ': null', text)
+        try:
+            return json.loads(fixed)
+        except Exception:
+            raise KaprukaAPIError(
+                f"Unparseable response from Kapruka API: {text[:300]}"
+            )
+
+
+def _cache_key(endpoint: str, params: dict[str, Any]) -> str:
+    """Stable key from endpoint + sorted params."""
+    payload = json.dumps(
+        {"e": endpoint, "p": params}, sort_keys=True, default=str, ensure_ascii=False
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _ttl_for(endpoint: str) -> float:
+    return _TTL_BY_ENDPOINT.get(endpoint, 0.0)
+
+
+class KaprukaClient:
+    """Stateless async client. Create one per request or share via lifespan."""
+
+    def __init__(self) -> None:
+        self._base = settings.api_base_url.rstrip("/")
+        self._timeout = settings.request_timeout
+        self._headers = {
+            "Authorization": f"Bearer {settings.api_key}",
+            "Accept": "application/json",
+            # Default httpx UA ("python-httpx/...") is flagged by Cloudflare's
+            # Bot Fight Mode on www.kapruka.com. Identify ourselves explicitly.
+            "User-Agent": "kapruka-mcp/1.0 (+https://mcp.kapruka.com)",
+        }
+
+    async def post(
+        self,
+        endpoint: str,
+        body: dict[str, Any],
+        **query_params: Any,
+    ) -> dict[str, Any]:
+        """POST a JSON body to the JSP endpoint. Never cached.
+
+        Used for mutating endpoints like create_order. Currency and other
+        scalar selectors still ride on the query string for consistency with
+        GET endpoints; the body holds the resource representation.
+        """
+        clean_query = {k: v for k, v in query_params.items() if v is not None}
+        query: dict[str, Any] = {"endpoint": endpoint, **clean_query}
+        url = f"{self._base}{_JSP_PATH}"
+        logger.debug("POST %s params=%s body_keys=%s", url, query, list(body.keys()))
+        async with httpx.AsyncClient(
+            timeout=self._timeout, follow_redirects=True
+        ) as client:
+            response = await client.post(
+                url,
+                headers={**self._headers, "Content-Type": "application/json"},
+                params=query,
+                json=body,
+            )
+            response.raise_for_status()
+            return _parse_response(response)
+
+    async def call(self, endpoint: str, **params: Any) -> dict[str, Any]:
+        """Call the JSP endpoint. Cached per (endpoint, params) when TTL>0."""
+        clean_params = {k: v for k, v in params.items() if v is not None}
+        ttl = _ttl_for(endpoint)
+
+        if ttl > 0:
+            key = _cache_key(endpoint, clean_params)
+            hit = cache.get(key)
+            if hit is not None:
+                logger.debug("cache hit %s %s", endpoint, clean_params)
+                return hit
+        else:
+            key = None
+
+        query: dict[str, Any] = {"endpoint": endpoint, **clean_params}
+        url = f"{self._base}{_JSP_PATH}"
+        logger.debug("GET %s params=%s", url, query)
+        async with httpx.AsyncClient(
+            timeout=self._timeout, follow_redirects=True
+        ) as client:
+            response = await client.get(url, headers=self._headers, params=query)
+            response.raise_for_status()
+            data = _parse_response(response)
+
+        if key is not None:
+            cache.set(key, data, ttl)
+        return data
+
+
+
+================================================
+FILE: src/config/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: src/config/settings.py
+================================================
+"""Configuration loaded from environment variables."""
+
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _bool(key: str, default: bool) -> bool:
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _csv(key: str, default: list[str]) -> list[str]:
+    raw = os.getenv(key)
+    if not raw:
+        return default
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+class Settings:
+    # ── Upstream Kapruka API
+    api_base_url: str = os.getenv("KAPRUKA_API_BASE_URL", "http://localhost:8080/api/v1")
+    api_key: str = os.getenv("KAPRUKA_API_KEY", "")
+
+    # ── MCP server bind
+    mcp_host: str = os.getenv("MCP_HOST", "127.0.0.1")
+    mcp_port: int = int(os.getenv("MCP_PORT", "3200"))
+    log_level: str = os.getenv("LOG_LEVEL", "INFO")
+
+    # ── HTTP / request defaults
+    request_timeout: float = float(os.getenv("REQUEST_TIMEOUT", "30"))
+    default_page_size: int = 20
+    max_page_size: int = 100
+
+    # ── Rate limit (free public tier)
+    rate_limit_per_minute: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
+    rate_limit_enabled: bool = _bool("RATE_LIMIT_ENABLED", True)
+    # Tighter, separate hourly cap for kapruka_create_order. Each call spins up
+    # a payment session on the upstream backend — abuse posture is different
+    # from read tools, so the global per-minute limiter isn't sufficient.
+    order_rate_limit_per_hour: int = int(os.getenv("ORDER_RATE_LIMIT_PER_HOUR", "30"))
+    # IPs we trust to set X-Real-IP / X-Forwarded-For (i.e. our reverse proxy).
+    trusted_proxies: list[str] = _csv("TRUSTED_PROXIES", ["127.0.0.1", "::1"])
+
+    # ── MCP DNS-rebinding protection
+    # The MCP SDK validates the Host + Origin headers on the streamable-http
+    # endpoint. When fronted by Caddy on a public hostname, the public host
+    # must be in this list or every request is rejected with 421.
+    public_hosts: list[str] = _csv(
+        "PUBLIC_HOSTS",
+        ["127.0.0.1:*", "localhost:*", "[::1]:*"],
+    )
+    public_origins: list[str] = _csv(
+        "PUBLIC_ORIGINS",
+        ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+    )
+    # DNS-rebinding protection (Host + Origin validation) defends *localhost* MCP
+    # servers from malicious web pages. This server is public and fronted by Caddy
+    # (which already pins the Host to mcp.kapruka.com), and we WANT browser-based
+    # agents from any origin to reach it — otherwise hosted demos get a 403. So
+    # allow turning the Host/Origin check off via env. Content-Type validation on
+    # POST stays enforced regardless. Defaults to ON so self-hosters stay safe.
+    enable_dns_rebinding_protection: bool = (
+        os.getenv("ENABLE_DNS_REBINDING_PROTECTION", "true").strip().lower()
+        not in ("false", "0", "no", "off")
+    )
+
+    # ── Activity logging (Postgres on Eagle)
+    # When set, every MCP HTTP request is logged to the mcp_activity table.
+    # Leave unset for local dev — logging is silently skipped.
+    activity_db_url: str = os.getenv("ACTIVITY_DB_URL", "")
+
+
+settings = Settings()
+
+
+
+================================================
+FILE: src/static/index.html
+================================================
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kapruka MCP — connect any LLM to Sri Lanka's largest e-commerce catalog</title>
+<meta name="description" content="Free public MCP server for Kapruka.com. Connect Claude, ChatGPT, Cursor and any MCP-aware client to search products, browse categories, quote delivery, create guest-checkout orders with one-click pay links, and track existing orders." />
+
+<!-- Open Graph -->
+<meta property="og:title" content="Kapruka MCP Server" />
+<meta property="og:description" content="Connect any LLM to Sri Lanka's largest e-commerce catalog. Free public tier, no auth required." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://mcp.kapruka.com/" />
+<meta property="og:image" content="https://www.kapruka.com/static/image/logo.jpg?v2" />
+
+<link rel="icon" href="https://www.kapruka.com/favicon.ico" />
+
+<!-- Schema.org JSON-LD: lets search engines / MCP-aware crawlers index this server. -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebAPI",
+  "name": "Kapruka MCP",
+  "description": "Free public MCP server for Kapruka.com — Sri Lanka's largest e-commerce platform. Product, category, delivery and guest-checkout order tools.",
+  "documentation": "https://mcp.kapruka.com/",
+  "endpointURL": "https://mcp.kapruka.com/mcp",
+  "provider": {
+    "@type": "Organization",
+    "name": "Kapruka Holdings PLC",
+    "url": "https://www.kapruka.com/",
+    "email": "hello@kapruka.com"
+  }
+}
+</script>
+
+<style>
+  :root {
+    --brand:        #402970;
+    --brand-deep:   #2d1d50;
+    --brand-soft:   #f7f5fa;
+    --accent:       #f8da08;
+    --ink:          #1c1c1c;
+    --ink-soft:     #5f5f5f;
+    --line:         #e3e1ea;
+    --code-bg:      #1d1530;
+    --code-ink:     #e9e4f5;
+    --ok:           #1a8a3d;
+    --radius:       12px;
+    --shadow:       0 1px 2px rgba(64, 41, 112, 0.06), 0 6px 24px rgba(64, 41, 112, 0.08);
+    --mono:         ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans:         -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    color: var(--ink);
+    background: linear-gradient(180deg, var(--brand-soft) 0%, #ffffff 480px);
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: var(--brand); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .container { max-width: 920px; margin: 0 auto; padding: 0 24px; }
+
+  /* ── Header ─────────────────────────────────────────────────────────── */
+  header {
+    padding: 28px 0 16px;
+  }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 12px;
+    color: var(--brand); font-weight: 700; font-size: 18px; letter-spacing: -0.01em;
+  }
+  .brand img { height: 36px; width: auto; display: block; border-radius: 6px; }
+  .brand .sep { width: 1px; height: 22px; background: var(--line); }
+  .brand .product { font-weight: 600; color: var(--ink); }
+  .status {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 12px; background: #e7f6ec; color: var(--ok);
+    border-radius: 999px; font-size: 13px; font-weight: 600;
+  }
+  .status .dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--ok);
+    box-shadow: 0 0 0 0 rgba(26, 138, 61, 0.5);
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0   rgba(26, 138, 61, 0.5); }
+    70%  { box-shadow: 0 0 0 10px rgba(26, 138, 61, 0); }
+    100% { box-shadow: 0 0 0 0   rgba(26, 138, 61, 0); }
+  }
+
+  /* ── Hero ───────────────────────────────────────────────────────────── */
+  .hero { padding: 48px 0 36px; }
+  .hero h1 {
+    font-size: clamp(32px, 5vw, 48px);
+    line-height: 1.1; letter-spacing: -0.025em;
+    margin: 0 0 16px;
+    color: var(--brand-deep);
+  }
+  .hero .lede {
+    font-size: 19px; color: var(--ink-soft);
+    max-width: 640px; margin: 0;
+  }
+  .hero .lede strong { color: var(--ink); font-weight: 600; }
+
+  /* ── Endpoint card ──────────────────────────────────────────────────── */
+  .endpoint {
+    margin: 32px 0 16px;
+    padding: 22px 24px;
+    background: white;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+  }
+  .endpoint-label {
+    font-size: 11px; font-weight: 700; letter-spacing: 0.12em;
+    color: var(--brand); text-transform: uppercase; margin-bottom: 10px;
+  }
+  .endpoint-row {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .endpoint-url {
+    font-family: var(--mono); font-size: 17px; color: var(--ink);
+    font-weight: 600; word-break: break-all; flex: 1;
+  }
+  .copy-btn {
+    appearance: none; border: 1px solid var(--line); background: white;
+    color: var(--brand); font-weight: 600; font-size: 13px;
+    padding: 8px 14px; border-radius: 8px; cursor: pointer;
+    font-family: var(--sans);
+    transition: all 0.15s;
+  }
+  .copy-btn:hover { background: var(--brand); color: white; border-color: var(--brand); }
+  .copy-btn.copied { background: var(--ok); color: white; border-color: var(--ok); }
+  .endpoint-meta {
+    margin-top: 14px;
+    display: flex; gap: 18px; flex-wrap: wrap;
+    font-size: 13px; color: var(--ink-soft);
+  }
+  .endpoint-meta span::before {
+    content: "•"; margin-right: 8px; color: var(--accent); font-weight: 700;
+  }
+
+  /* ── Section headings ───────────────────────────────────────────────── */
+  section { padding: 36px 0; }
+  section h2 {
+    font-size: 22px; letter-spacing: -0.01em; color: var(--brand-deep);
+    margin: 0 0 18px;
+  }
+  section .section-lede { color: var(--ink-soft); margin: 0 0 22px; max-width: 640px; }
+
+  /* ── Tabs (Quick start) ─────────────────────────────────────────────── */
+  .tabs {
+    display: flex; gap: 4px; margin-bottom: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .tab {
+    appearance: none; border: 0; background: transparent;
+    padding: 10px 16px; cursor: pointer;
+    font-family: var(--sans); font-size: 14px; font-weight: 600; color: var(--ink-soft);
+    border-bottom: 2px solid transparent; margin-bottom: -1px;
+    transition: color 0.15s;
+  }
+  .tab:hover { color: var(--brand); }
+  .tab[aria-selected="true"] { color: var(--brand); border-bottom-color: var(--brand); }
+  .panel { display: none; }
+  .panel[data-active] { display: block; }
+
+  /* ── Code blocks ────────────────────────────────────────────────────── */
+  .code-wrap {
+    position: relative;
+    margin: 16px 0 0;
+  }
+  pre {
+    margin: 0;
+    background: var(--code-bg);
+    color: var(--code-ink);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    overflow-x: auto;
+    font-family: var(--mono); font-size: 13.5px; line-height: 1.55;
+  }
+  pre code { color: inherit; }
+  .code-wrap .copy-btn {
+    position: absolute; top: 10px; right: 10px;
+    background: rgba(255,255,255,0.06); color: var(--code-ink);
+    border-color: rgba(255,255,255,0.12);
+  }
+  .code-wrap .copy-btn:hover {
+    background: var(--accent); color: var(--brand-deep); border-color: var(--accent);
+  }
+  .code-note {
+    font-size: 13px; color: var(--ink-soft); margin: 10px 0 0;
+  }
+  .code-note code {
+    background: var(--brand-soft); padding: 2px 6px; border-radius: 4px;
+    font-family: var(--mono); font-size: 12.5px; color: var(--brand-deep);
+  }
+
+  /* ── Tools grid ─────────────────────────────────────────────────────── */
+  .tools {
+    display: grid; gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  }
+  .tool {
+    padding: 20px;
+    background: white;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    transition: all 0.15s;
+  }
+  .tool:hover { transform: translateY(-2px); box-shadow: var(--shadow); border-color: rgba(64,41,112,0.2); }
+  .tool .icon {
+    width: 36px; height: 36px; border-radius: 10px;
+    background: var(--brand-soft);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 18px; margin-bottom: 12px;
+  }
+  .tool h3 {
+    font-family: var(--mono); font-size: 14px; font-weight: 600;
+    color: var(--brand); margin: 0 0 8px; word-break: break-word;
+  }
+  .tool p {
+    font-size: 14px; color: var(--ink-soft); margin: 0 0 12px;
+  }
+  .tool .params {
+    display: flex; flex-wrap: wrap; gap: 4px;
+  }
+  .tool .params code {
+    font-family: var(--mono); font-size: 11.5px;
+    background: var(--brand-soft); color: var(--brand-deep);
+    padding: 2px 7px; border-radius: 999px;
+  }
+
+  /* ── Limits / footer ────────────────────────────────────────────────── */
+  .limits {
+    background: white; border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 22px 24px;
+  }
+  .limits ul { margin: 0; padding-left: 20px; }
+  .limits li { margin: 6px 0; color: var(--ink-soft); }
+  .limits li strong { color: var(--ink); }
+
+  footer {
+    margin-top: 24px; padding: 32px 0;
+    border-top: 1px solid var(--line);
+    color: var(--ink-soft); font-size: 13px;
+  }
+  footer .row {
+    display: flex; gap: 16px; flex-wrap: wrap;
+    align-items: center; justify-content: space-between;
+  }
+  footer a { color: var(--brand); }
+
+  /* ── Mobile tweaks ──────────────────────────────────────────────────── */
+  @media (max-width: 560px) {
+    .hero { padding: 32px 0 24px; }
+    .endpoint-url { font-size: 14px; }
+    section { padding: 28px 0; }
+  }
+</style>
+</head>
+<body>
+
+<div class="container">
+
+  <header>
+    <div class="topbar">
+      <a class="brand" href="https://www.kapruka.com" target="_blank" rel="noopener">
+        <img src="https://www.kapruka.com/static/image/logo.jpg?v2" alt="Kapruka" />
+        <span class="sep"></span>
+        <span class="product">MCP Server</span>
+      </a>
+      <span class="status" title="Live and serving requests">
+        <span class="dot"></span> Live
+      </span>
+    </div>
+  </header>
+
+  <section class="hero">
+    <h1>Plug any LLM into Sri Lanka's<br/>largest local e-commerce enterprise.</h1>
+    <p class="lede">
+      A <strong>free public MCP server</strong> for <a href="https://www.kapruka.com" target="_blank" rel="noopener">Kapruka.com</a>.
+      Search products, browse categories, quote delivery, create guest-checkout
+      orders with click-to-pay links, and track existing orders — from Claude,
+      ChatGPT, Cursor, or any MCP-aware client.
+    </p>
+
+    <div class="endpoint">
+      <div class="endpoint-label">MCP endpoint</div>
+      <div class="endpoint-row">
+        <code class="endpoint-url" id="endpoint-url">https://mcp.kapruka.com/mcp</code>
+        <button class="copy-btn" data-copy="#endpoint-url">Copy</button>
+      </div>
+      <div class="endpoint-meta">
+        <span>Streamable HTTP transport</span>
+        <span>No auth required</span>
+        <span>60 requests / min per IP</span>
+        <span>30 orders / hour per IP</span>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Quick start</h2>
+    <p class="section-lede">Drop one snippet into your client, restart, done.</p>
+
+    <div class="tabs" role="tablist">
+      <button class="tab" role="tab" aria-selected="true" data-tab="claude">Claude Desktop</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="cursor">Cursor</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="chatgpt">ChatGPT</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="inspector">MCP Inspector</button>
+    </div>
+
+    <!-- Claude Desktop -->
+    <div class="panel" data-tab-panel="claude" data-active>
+      <div class="code-wrap">
+        <button class="copy-btn" data-copy="#code-claude">Copy</button>
+<pre><code id="code-claude">{
+  "mcpServers": {
+    "kapruka": {
+      "url": "https://mcp.kapruka.com/mcp"
+    }
+  }
+}</code></pre>
+      </div>
+      <p class="code-note">
+        Save to <code>%APPDATA%\Claude\claude_desktop_config.json</code> on Windows
+        or <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> on macOS, then restart Claude Desktop.
+      </p>
+    </div>
+
+    <!-- Cursor -->
+    <div class="panel" data-tab-panel="cursor">
+      <div class="code-wrap">
+        <button class="copy-btn" data-copy="#code-cursor">Copy</button>
+<pre><code id="code-cursor">{
+  "mcpServers": {
+    "kapruka": {
+      "url": "https://mcp.kapruka.com/mcp"
+    }
+  }
+}</code></pre>
+      </div>
+      <p class="code-note">
+        Settings → MCP → Add new server, or paste into <code>~/.cursor/mcp.json</code>.
+      </p>
+    </div>
+
+    <!-- ChatGPT -->
+    <div class="panel" data-tab-panel="chatgpt">
+      <div class="code-wrap">
+        <button class="copy-btn" data-copy="#code-chatgpt">Copy</button>
+<pre><code id="code-chatgpt">Server URL:  https://mcp.kapruka.com/mcp
+Transport:   Streamable HTTP
+Auth:        None</code></pre>
+      </div>
+      <p class="code-note">
+        In ChatGPT, open <strong>Settings → Connectors → Add MCP server</strong> and paste the URL.
+      </p>
+    </div>
+
+    <!-- MCP Inspector -->
+    <div class="panel" data-tab-panel="inspector">
+      <div class="code-wrap">
+        <button class="copy-btn" data-copy="#code-inspector">Copy</button>
+<pre><code id="code-inspector">npx @modelcontextprotocol/inspector</code></pre>
+      </div>
+      <p class="code-note">
+        In the Inspector UI: choose <strong>Streamable HTTP</strong>, paste
+        <code>https://mcp.kapruka.com/mcp</code>, click <strong>Connect</strong>.
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Available tools</h2>
+    <p class="section-lede">Seven tools for product discovery, delivery quoting, guest checkout, and order tracking — all return structured results in markdown or JSON.</p>
+
+    <div class="tools">
+      <div class="tool">
+        <div class="icon">🔍</div>
+        <h3>kapruka_search_products</h3>
+        <p>Search the catalog by keyword with category, price range, stock, and sort filters. Pagination capped at 3 pages.</p>
+        <div class="params">
+          <code>q</code><code>category</code><code>min_price</code><code>max_price</code><code>in_stock_only</code><code>sort</code><code>limit</code><code>cursor</code><code>currency</code>
+        </div>
+      </div>
+
+      <div class="tool">
+        <div class="icon">📦</div>
+        <h3>kapruka_get_product</h3>
+        <p>Full details for any product by ID — name, price, stock, variants, images, shipping, and a direct URL.</p>
+        <div class="params">
+          <code>product_id</code><code>currency</code>
+        </div>
+      </div>
+
+      <div class="tool">
+        <div class="icon">🗂️</div>
+        <h3>kapruka_list_categories</h3>
+        <p>Top-level category names with browse URLs — pass any name as the <code>category</code> filter to search.</p>
+        <div class="params">
+          <code>depth</code>
+        </div>
+      </div>
+
+      <div class="tool">
+        <div class="icon">📍</div>
+        <h3>kapruka_list_delivery_cities</h3>
+        <p>Search Kapruka's delivery network by canonical name or vernacular alias. Returns up to 50 matches per query.</p>
+        <div class="params">
+          <code>query</code><code>limit</code>
+        </div>
+      </div>
+
+      <div class="tool">
+        <div class="icon">🚚</div>
+        <h3>kapruka_check_delivery</h3>
+        <p>Check whether an order can be delivered to a city on a given date, with the flat LKR rate and a perishable warning when the product code is a cake / flower / combo.</p>
+        <div class="params">
+          <code>city</code><code>delivery_date</code><code>product_id</code>
+        </div>
+      </div>
+
+      <div class="tool">
+        <div class="icon">🛒</div>
+        <h3>kapruka_create_order</h3>
+        <p>Create a guest-checkout order and return a click-to-pay URL — no Kapruka account required. Prices are locked for 60 minutes, multi-currency, capped at 30 orders/hr per IP.</p>
+        <div class="params">
+          <code>cart</code><code>recipient</code><code>delivery</code><code>sender</code><code>gift_message</code><code>currency</code>
+        </div>
+      </div>
+
+      <div class="tool">
+        <div class="icon">📦</div>
+        <h3>kapruka_track_order</h3>
+        <p>Look up status, recipient, items, and timestamped delivery progress for any Kapruka order. Customer reads the order number off their confirmation email or order complete page.</p>
+        <div class="params">
+          <code>order_number</code>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Free tier limits</h2>
+    <div class="limits">
+      <ul>
+        <li><strong>60 requests per minute</strong> per client IP across all tools. Standard <code>RateLimit-*</code> headers on every response.</li>
+        <li><strong>30 <code>kapruka_create_order</code> calls per hour</strong> per client IP, on top of the per-minute cap.</li>
+        <li><strong>Guest checkout</strong> — orders create a 60-minute click-to-pay link with locked prices. Customer pays in the browser without logging in.</li>
+        <li><strong>Server-side cache</strong> of up to 30 minutes for product / category reads — write endpoints are never cached.</li>
+        <li><strong>Need higher limits, agent partnerships, or commercial integrations?</strong>
+            Reach out at <a href="mailto:hello@kapruka.com">hello@kapruka.com</a>.</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="row">
+      <div>
+        Built by <a href="https://www.kapruka.com" target="_blank" rel="noopener">Kapruka Techroot Pvt Ltd</a> —
+        the IT subsidiary powering Kapruka.com, Sri Lanka's largest local e-commerce enterprise.
+      </div>
+      <div>
+        <a href="/health">/health</a> · <a href="/stats">/stats</a>
+      </div>
+    </div>
+  </footer>
+
+</div>
+
+<script>
+  // ── Tabs
+  const tabs = document.querySelectorAll('.tab');
+  const panels = document.querySelectorAll('[data-tab-panel]');
+  tabs.forEach(t => {
+    t.addEventListener('click', () => {
+      const target = t.getAttribute('data-tab');
+      tabs.forEach(x => x.setAttribute('aria-selected', String(x === t)));
+      panels.forEach(p => {
+        if (p.getAttribute('data-tab-panel') === target) p.setAttribute('data-active', '');
+        else p.removeAttribute('data-active');
+      });
+    });
+  });
+
+  // ── Copy buttons
+  document.querySelectorAll('.copy-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const sel = btn.getAttribute('data-copy');
+      const el = document.querySelector(sel);
+      if (!el) return;
+      const text = el.innerText.trim();
+      try {
+        await navigator.clipboard.writeText(text);
+        const original = btn.textContent;
+        btn.textContent = 'Copied!';
+        btn.classList.add('copied');
+        setTimeout(() => {
+          btn.textContent = original;
+          btn.classList.remove('copied');
+        }, 1400);
+      } catch (e) {
+        // graceful fallback: select the text
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel2 = window.getSelection();
+        sel2.removeAllRanges();
+        sel2.addRange(range);
+      }
+    });
+  });
+</script>
+
+</body>
+</html>
+
+
+
+================================================
+FILE: src/tools/__init__.py
+================================================
+from src.tools import categories, products
+
+__all__ = ["products", "categories"]
+
+
+
+================================================
+FILE: src/tools/categories.py
+================================================
+"""MCP tool: kapruka_list_categories."""
+
+import json
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.api.client import KaprukaClient, handle_api_error
+from src.server import mcp
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+# Fields stripped from upstream category objects before returning to clients.
+# Counts and internal IDs are deliberately withheld to discourage catalog
+# enumeration / scraping.
+_STRIP_FIELDS = (
+    "id", "slug", "parent_id", "path", "depth",
+    "product_count", "seo_title", "url", "image_url",
+)
+
+
+def _sanitize(categories: list[dict], max_depth: int, current_depth: int = 1) -> list[dict]:
+    """Return a copy of the tree with only `name`, `url`, and (optionally) `children`."""
+    out: list[dict] = []
+    for cat in categories:
+        node: dict = {"name": cat.get("name", "")}
+        url = cat.get("url")
+        if url:
+            node["url"] = url
+        children = cat.get("children", []) or []
+        if children and current_depth < max_depth:
+            node["children"] = _sanitize(children, max_depth, current_depth + 1)
+        out.append(node)
+    return out
+
+
+def _tree_to_markdown(categories: list[dict], indent: int = 0) -> list[str]:
+    lines: list[str] = []
+    prefix = "  " * indent
+    for cat in categories:
+        name = cat["name"]
+        url = cat.get("url")
+        line = f"{prefix}- [{name}]({url})" if url else f"{prefix}- {name}"
+        lines.append(line)
+        children = cat.get("children", [])
+        if children:
+            lines.extend(_tree_to_markdown(children, indent + 1))
+    return lines
+
+
+# ── Input model ───────────────────────────────────────────────────────────────
+
+
+class ListCategoriesInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    depth: int = Field(
+        default=1,
+        description="How many levels of sub-categories to include (1 or 2). Default 1.",
+        ge=1,
+        le=2,
+    )
+    response_format: str = Field(
+        default="markdown",
+        description="'markdown' for human-readable output, 'json' for raw structured data.",
+    )
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_format(cls, v: str) -> str:
+        if v not in ("markdown", "json"):
+            raise ValueError("response_format must be 'markdown' or 'json'")
+        return v
+
+
+# ── Tool ─────────────────────────────────────────────────────────────────────
+
+
+@mcp.tool(
+    name="kapruka_list_categories",
+    annotations={
+        "title": "List Kapruka Product Categories",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def kapruka_list_categories(params: ListCategoriesInput) -> str:
+    """List top-level Kapruka product categories by name with browse URLs.
+
+    Returns category names (usable as the `category` filter on kapruka_search_products)
+    plus the public Kapruka.com URL for each category landing page — useful for shopping
+    agents that want to send users directly to a category to browse. Internal IDs and
+    product counts are not exposed. Results are cached for 30 minutes server-side.
+
+    Args:
+        params (ListCategoriesInput):
+            - depth (int): Sub-category levels to include, 1 or 2 (default 1)
+            - response_format (str): 'markdown' (default) or 'json'
+
+    Returns:
+        str: Category tree in the requested format.
+
+        JSON schema:
+        {
+          "categories": [
+            {
+              "name": str,
+              "url": str,                  # kapruka.com category landing page
+              "children": [{"name": str, "url": str, "children": [...]}]
+            }
+          ]
+        }
+
+        Error: "Error: <message>" on failure.
+    """
+    try:
+        client = KaprukaClient()
+        data = await client.call("categories", depth=params.depth)
+    except Exception as e:
+        return handle_api_error(e)
+
+    raw: list[dict] = data.get("categories", [])
+    if not raw:
+        return "No categories available."
+
+    categories = _sanitize(raw, params.depth)
+
+    if params.response_format == "json":
+        return json.dumps({"categories": categories}, indent=2, ensure_ascii=False)
+
+    lines = ["## Kapruka Categories", ""]
+    lines.extend(_tree_to_markdown(categories))
+    return "\n".join(lines)
+
+
+
+================================================
+FILE: src/tools/delivery.py
+================================================
+"""MCP tools: kapruka_list_delivery_cities, kapruka_check_delivery."""
+
+import json
+from datetime import date as Date, datetime, timedelta, timezone
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.api.client import KaprukaClient, handle_api_error
+from src.server import mcp
+
+# ── Constants ────────────────────────────────────────────────────────────────
+
+# Sri Lanka standard time — all "today" logic anchors here, not the MCP host clock.
+_LK_TZ = timezone(timedelta(hours=5, minutes=30))
+
+# Product-code prefixes that are reliably perishable. Used to add a
+# soft warning when the user picks a far-future delivery date for these items.
+# Backend has no per-product perishable flag — this heuristic covers the bulk.
+_PERISHABLE_PREFIXES = ("CAKE", "FLOWER", "COMBO")
+
+
+def _is_perishable(product_id: str | None) -> bool:
+    if not product_id:
+        return False
+    return product_id.upper().startswith(_PERISHABLE_PREFIXES)
+
+
+def _clean_aliases(aliases: list | None) -> list[str]:
+    """Backend includes a literal 'none' placeholder for cities with no alias."""
+    if not aliases:
+        return []
+    return [a for a in aliases if a and a.lower() != "none"]
+
+
+def _today_lk() -> str:
+    return datetime.now(_LK_TZ).date().isoformat()
+
+
+# ── Tool 1: kapruka_list_delivery_cities ──────────────────────────────────────
+
+
+class ListDeliveryCitiesInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    query: Optional[str] = Field(
+        default=None,
+        description=(
+            "Filter cities by partial match against name or aliases (case-insensitive). "
+            "Omit to see the first `limit` cities alphabetically."
+        ),
+        max_length=50,
+    )
+    limit: int = Field(
+        default=25,
+        description="Max cities to return (1–50).",
+        ge=1,
+        le=50,
+    )
+    response_format: str = Field(
+        default="markdown",
+        description="'markdown' (default) or 'json'",
+    )
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_format(cls, v: str) -> str:
+        if v not in ("markdown", "json"):
+            raise ValueError("response_format must be 'markdown' or 'json'")
+        return v
+
+
+@mcp.tool(
+    name="kapruka_list_delivery_cities",
+    annotations={
+        "title": "List Kapruka Delivery Cities",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def kapruka_list_delivery_cities(params: ListDeliveryCitiesInput) -> str:
+    """List or search Sri Lankan cities Kapruka delivers to.
+
+    Use the `query` param to filter (e.g. "colombo" → all Colombo zones,
+    "anur" → Anuradhapura). Without a query you get the first 25 cities
+    alphabetically, which is rarely what an agent needs — pass a query.
+
+    Returns canonical city names (use these as the `city` argument to
+    kapruka_check_delivery) plus any common aliases / vernacular spellings.
+
+    Args:
+        params (ListDeliveryCitiesInput):
+            - query (Optional[str]): Partial match filter
+            - limit (int): Max results, 1–50 (default 25)
+            - response_format (str): 'markdown' (default) or 'json'
+
+    Returns:
+        str: Cities list in the requested format.
+
+        JSON schema:
+        {
+          "cities": [{"name": str, "aliases": [str]}],
+          "total_matched": int,
+          "showing": int
+        }
+    """
+    try:
+        client = KaprukaClient()
+        data = await client.call("delivery_cities")
+    except Exception as e:
+        return handle_api_error(e)
+
+    raw: list[dict] = data.get("cities", [])
+    cleaned = [
+        {"name": c.get("name", ""), "aliases": _clean_aliases(c.get("aliases"))}
+        for c in raw
+        if c.get("name")
+    ]
+
+    if params.query:
+        q = params.query.lower()
+        cleaned = [
+            c for c in cleaned
+            if q in c["name"].lower()
+            or any(q in a.lower() for a in c["aliases"])
+        ]
+
+    total = len(cleaned)
+    cities = cleaned[: params.limit]
+
+    if params.response_format == "json":
+        return json.dumps(
+            {"cities": cities, "total_matched": total, "showing": len(cities)},
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    if not cities:
+        scope = f"matching '{params.query}'" if params.query else ""
+        return f"No delivery cities found {scope}.".strip() + " Try a broader query."
+
+    header = (
+        f"## Kapruka delivery cities — '{params.query}' ({len(cities)} of {total})"
+        if params.query
+        else f"## Kapruka delivery cities ({len(cities)} of {total} total)"
+    )
+    lines = [header, ""]
+    for c in cities:
+        if c["aliases"]:
+            lines.append(f"- **{c['name']}**  _aliases: {', '.join(c['aliases'])}_")
+        else:
+            lines.append(f"- **{c['name']}**")
+
+    if total > len(cities):
+        lines.append("")
+        lines.append(
+            f"_{total - len(cities)} more match — refine `query` or raise `limit` to see them._"
+        )
+    return "\n".join(lines)
+
+
+# ── Tool 2: kapruka_check_delivery ────────────────────────────────────────────
+
+
+class CheckDeliveryInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    city: str = Field(
+        ...,
+        description=(
+            "Canonical city name (use kapruka_list_delivery_cities to find one). "
+            "Examples: 'Colombo 03', 'Anuradhapura', 'Galle'."
+        ),
+        min_length=2,
+        max_length=100,
+    )
+    delivery_date: Optional[str] = Field(
+        default=None,
+        description=(
+            "Target delivery date in ISO format (YYYY-MM-DD), Sri Lanka time. "
+            "Omit to check today."
+        ),
+    )
+    product_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional product ID. If provided and the product looks perishable "
+            "(cake/flower/combo codes), a freshness warning is added when the chosen "
+            "date is more than 1 day out."
+        ),
+    )
+    response_format: str = Field(
+        default="markdown",
+        description="'markdown' (default) or 'json'",
+    )
+
+    @field_validator("delivery_date")
+    @classmethod
+    def validate_date(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        try:
+            Date.fromisoformat(v)
+        except Exception:
+            raise ValueError("delivery_date must be in YYYY-MM-DD format")
+        return v
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_format(cls, v: str) -> str:
+        if v not in ("markdown", "json"):
+            raise ValueError("response_format must be 'markdown' or 'json'")
+        return v
+
+
+def _perishable_warning(product_id: str, delivery_date_iso: str) -> Optional[str]:
+    """Warn if a perishable item is being scheduled more than 1 day out."""
+    try:
+        d = Date.fromisoformat(delivery_date_iso)
+    except Exception:
+        return None
+    today = datetime.now(_LK_TZ).date()
+    if (d - today).days <= 1:
+        return None
+    return (
+        f"Note: Product `{product_id}` looks like a perishable item "
+        f"(cake/flower/combo). Same-day or next-day delivery is recommended; "
+        f"freshness on {delivery_date_iso} is not guaranteed."
+    )
+
+
+@mcp.tool(
+    name="kapruka_check_delivery",
+    annotations={
+        "title": "Check Kapruka Delivery Availability and Rate",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": False,  # depends on real-time clock
+        "openWorldHint": True,
+    },
+)
+async def kapruka_check_delivery(params: CheckDeliveryInput) -> str:
+    """Check whether Kapruka can deliver to a given city on a given date, and at what rate.
+
+    Returns the flat delivery rate (LKR), whether the requested date is available,
+    and — if not — the next available date plus reason. Kapruka delivers as a
+    single shipment per order at one flat rate regardless of item count.
+
+    If a `product_id` is supplied and the code matches a perishable family
+    (CAKE*, FLOWER*, COMBO*), an extra warning is added when the chosen
+    delivery date is more than 1 day out.
+
+    Args:
+        params (CheckDeliveryInput):
+            - city (str): Canonical city name (e.g. 'Colombo 03', 'Galle')
+            - delivery_date (Optional[str]): YYYY-MM-DD; defaults to today (LK time)
+            - product_id (Optional[str]): Optional, enables perishable warning
+            - response_format (str): 'markdown' (default) or 'json'
+
+    Returns:
+        str: Delivery feasibility + rate in the requested format.
+
+        JSON schema:
+        {
+          "city": str,
+          "now": str,                       # ISO timestamp, Sri Lanka time
+          "checked_date": str,              # YYYY-MM-DD
+          "available": bool,
+          "rate": number,                   # flat LKR rate per order
+          "currency": "LKR",
+          "reason": str | null,             # populated when available=false
+          "next_available_date": str|null,  # populated when available=false
+          "perishable_warning": str | null  # populated when product_id is perishable
+        }
+    """
+    target_date = params.delivery_date or _today_lk()
+
+    try:
+        client = KaprukaClient()
+        data = await client.call(
+            "delivery_check",
+            city=params.city,
+            delivery_date=target_date,
+        )
+    except Exception as e:
+        return handle_api_error(e)
+
+    warning = None
+    if _is_perishable(params.product_id):
+        warning = _perishable_warning(params.product_id, target_date)
+
+    if params.response_format == "json":
+        out = dict(data)
+        out["perishable_warning"] = warning
+        return json.dumps(out, indent=2, ensure_ascii=False)
+
+    # ── Markdown
+    city = data.get("city", params.city)
+    checked = data.get("checked_date", target_date)
+    available = bool(data.get("available"))
+    rate = data.get("rate")
+    currency = data.get("currency", "LKR")
+
+    lines = [f"## Delivery to {city} on {checked}"]
+    if available:
+        if rate is not None:
+            lines.append(f"**Available** — flat rate {currency} {rate:,}")
+        else:
+            lines.append("**Available**")
+    else:
+        lines.append("**Not available on this date.**")
+        reason = data.get("reason")
+        if reason:
+            lines.append(f"- {reason}")
+        next_date = data.get("next_available_date")
+        if next_date:
+            lines.append(f"- Next available: **{next_date}**")
+        if rate is not None:
+            lines.append(f"- Rate when available: {currency} {rate:,}")
+
+    if warning:
+        lines.append("")
+        lines.append(warning)
+
+    return "\n".join(lines)
+
+
+
+================================================
+FILE: src/tools/orders.py
+================================================
+"""MCP tools: kapruka_create_order, kapruka_track_order."""
+
+import json
+import re
+import uuid
+from datetime import date as Date, datetime, timedelta, timezone
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.api.client import KaprukaClient, handle_api_error
+from src.server import mcp
+
+SUPPORTED_CURRENCIES = ["LKR", "USD", "GBP", "AUD", "CAD", "EUR"]
+
+# All "today" checks anchor on Sri Lanka time, not the MCP host clock.
+_LK_TZ = timezone(timedelta(hours=5, minutes=30))
+
+# Hard cart caps — pushed up from upstream into the MCP so we reject obviously
+# bad input before burning a backend round-trip. Values from product call.
+_MAX_CART_ITEMS = 30
+_MAX_QTY_PER_ITEM = 99
+_MAX_ICING_TEXT = 120
+_MAX_GIFT_MESSAGE = 300
+
+# Permissive: E.164 ("+9477..."), local SL ("077...", "0117..."), with spaces /
+# dashes / parens allowed. Backend normalises — we just block empty/garbage.
+_PHONE_RE = re.compile(r"^[+\d][\d\s\-()]{6,30}$")
+
+
+# ── Sub-models ───────────────────────────────────────────────────────────────
+
+
+class CartItem(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    product_id: str = Field(
+        ...,
+        description="Kapruka product ID (e.g. 'cake00ka002034').",
+        min_length=3,
+        max_length=80,
+    )
+    quantity: int = Field(
+        default=1,
+        description=f"Quantity (1–{_MAX_QTY_PER_ITEM}).",
+        ge=1,
+        le=_MAX_QTY_PER_ITEM,
+    )
+    icing_text: Optional[str] = Field(
+        default=None,
+        description="Cake icing text. Silently ignored for non-cake products.",
+        max_length=_MAX_ICING_TEXT,
+    )
+
+
+class Recipient(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    name: str = Field(..., description="Recipient name shown on the order.", min_length=1, max_length=80)
+    phone: str = Field(
+        ...,
+        description="Recipient phone — E.164 (+9477…) or local SL (077…) format.",
+        min_length=7,
+        max_length=30,
+    )
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        if not _PHONE_RE.match(v):
+            raise ValueError("phone must be a valid phone number (E.164 or local Sri Lanka format)")
+        return v
+
+
+class Delivery(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    address: str = Field(..., description="Street address.", min_length=3, max_length=250)
+    city: str = Field(
+        ...,
+        description="Must be a Kapruka delivery city — use kapruka_list_delivery_cities to look up valid names.",
+        min_length=2,
+        max_length=100,
+    )
+    location_type: str = Field(
+        default="house",
+        description="One of: house, apartment, office, other.",
+    )
+    date: str = Field(
+        ...,
+        description="Delivery date in YYYY-MM-DD (Asia/Colombo). Must be today or future.",
+    )
+    instructions: Optional[str] = Field(
+        default=None,
+        description="Free-form delivery instructions.",
+        max_length=250,
+    )
+
+    @field_validator("location_type")
+    @classmethod
+    def validate_loc(cls, v: str) -> str:
+        allowed = {"house", "apartment", "office", "other"}
+        if v not in allowed:
+            raise ValueError(f"location_type must be one of: {', '.join(sorted(allowed))}")
+        return v
+
+    @field_validator("date")
+    @classmethod
+    def validate_date(cls, v: str) -> str:
+        try:
+            d = Date.fromisoformat(v)
+        except Exception:
+            raise ValueError("delivery.date must be YYYY-MM-DD")
+        today_lk = datetime.now(_LK_TZ).date()
+        if d < today_lk:
+            raise ValueError(
+                f"delivery.date {v} is in the past (Asia/Colombo today is {today_lk.isoformat()})"
+            )
+        return v
+
+
+class Sender(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    name: str = Field(..., description="Sender name on the gift card.", min_length=1, max_length=80)
+    anonymous: bool = Field(
+        default=False,
+        description="If true, gift card shows 'Anonymous' instead of the sender name.",
+    )
+
+
+# ── Tool input ───────────────────────────────────────────────────────────────
+
+
+class CreateOrderInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    cart: list[CartItem] = Field(
+        ...,
+        description=f"1–{_MAX_CART_ITEMS} items.",
+        min_length=1,
+        max_length=_MAX_CART_ITEMS,
+    )
+    recipient: Recipient
+    delivery: Delivery
+    sender: Sender
+    gift_message: Optional[str] = Field(
+        default=None,
+        description="Optional gift card message.",
+        max_length=_MAX_GIFT_MESSAGE,
+    )
+    currency: str = Field(
+        default="LKR",
+        description=f"Pricing currency. Supported: {', '.join(SUPPORTED_CURRENCIES)}.",
+    )
+    response_format: str = Field(
+        default="markdown",
+        description="'markdown' (default) or 'json'.",
+    )
+
+    @field_validator("currency")
+    @classmethod
+    def validate_currency(cls, v: str) -> str:
+        v = v.upper()
+        if v not in SUPPORTED_CURRENCIES:
+            raise ValueError(f"currency must be one of: {', '.join(SUPPORTED_CURRENCIES)}")
+        return v
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_format(cls, v: str) -> str:
+        if v not in ("markdown", "json"):
+            raise ValueError("response_format must be 'markdown' or 'json'")
+        return v
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _fmt_total(amount, currency: str) -> str:
+    if amount is None:
+        return f"{currency} —"
+    if currency == "LKR":
+        return f"LKR {amount:,.0f}"
+    return f"{currency} {amount:,.2f}"
+
+
+# ── Tool ─────────────────────────────────────────────────────────────────────
+
+
+@mcp.tool(
+    name="kapruka_create_order",
+    annotations={
+        "title": "Create Kapruka Order (Guest Checkout)",
+        "readOnlyHint": False,
+        # Creating a checkout session doesn't destroy or overwrite anything;
+        # payment is a separate step the customer performs in the browser.
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def kapruka_create_order(params: CreateOrderInput) -> str:
+    """Create a guest-checkout order on Kapruka and return a click-to-pay link.
+
+    Builds a Kapruka order from the supplied cart + recipient + delivery + sender,
+    then returns a checkout URL the customer opens in a browser to complete payment.
+    No Kapruka account is required. Prices are locked for the lifetime of the link
+    (60 minutes) — the customer pays exactly the quoted grand total even if the
+    catalog price changes meanwhile.
+
+    Free public tier limits: 30 orders per hour per client IP. Cart up to 30 items,
+    quantity up to 99 per item. A fresh idempotency key is generated per call so
+    retries on transient errors return the same checkout URL rather than duplicates.
+
+    Args:
+        params (CreateOrderInput):
+            - cart (list[CartItem]): 1–30 items. Each: product_id, quantity (default 1), optional icing_text (cakes only).
+            - recipient (Recipient): name + phone (E.164 +9477… or local 077…)
+            - delivery (Delivery): address, city (must be Kapruka-deliverable — use kapruka_list_delivery_cities), location_type (house/apartment/office/other, default house), date (YYYY-MM-DD, today-or-future Asia/Colombo), optional instructions
+            - sender (Sender): name + anonymous flag
+            - gift_message (Optional[str]): Up to 300 chars
+            - currency (str): LKR (default), USD, GBP, AUD, CAD, EUR
+            - response_format (str): 'markdown' (default) or 'json'
+
+    Returns:
+        str: Order confirmation with checkout URL.
+
+        JSON schema:
+        {
+          "checkout_url": str,           # Open in browser to pay (no login required)
+          "order_ref": str,              # e.g. "ORD-20260520-7823"
+          "summary": {
+            "items_total":   number,
+            "delivery_fee":  number,
+            "addons_total":  number,
+            "grand_total":   number,     # items_total + delivery_fee + addons_total
+            "currency":      str
+          },
+          "expires_at": str              # ISO 8601 — link stops working after this
+        }
+
+        Error: "Error (<code>): <message>" on failure. Common codes:
+          empty_cart, missing_field, past_delivery_date, product_not_found,
+          product_out_of_stock, city_not_deliverable, date_not_deliverable.
+    """
+    body: dict = {
+        "auth_token": None,
+        "idempotency_key": str(uuid.uuid4()),
+        "cart": [item.model_dump(exclude_none=True) for item in params.cart],
+        "recipient": params.recipient.model_dump(),
+        "delivery": params.delivery.model_dump(exclude_none=True),
+        "sender": params.sender.model_dump(),
+    }
+    if params.gift_message:
+        body["gift_message"] = params.gift_message
+
+    try:
+        client = KaprukaClient()
+        data = await client.post(
+            "create_order",
+            body=body,
+            currency=params.currency,
+        )
+    except Exception as e:
+        return handle_api_error(e)
+
+    if params.response_format == "json":
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    # ── Markdown
+    summary = data.get("summary") or {}
+    currency = summary.get("currency") or params.currency
+    order_ref = data.get("order_ref", "—")
+    checkout_url = data.get("checkout_url", "")
+    expires_at = data.get("expires_at", "")
+
+    lines: list[str] = [
+        f"## Order created — `{order_ref}`",
+        "",
+        f"**Grand total:** {_fmt_total(summary.get('grand_total'), currency)}",
+        "",
+        "| | |",
+        "|---|---|",
+        f"| Items | {_fmt_total(summary.get('items_total'), currency)} |",
+        f"| Delivery | {_fmt_total(summary.get('delivery_fee'), currency)} |",
+    ]
+    if summary.get("addons_total"):
+        lines.append(f"| Addons | {_fmt_total(summary.get('addons_total'), currency)} |")
+    lines.append("")
+
+    if checkout_url:
+        lines.append(f"**[Open checkout to pay]({checkout_url})**")
+        lines.append("")
+    if expires_at:
+        lines.append(f"_Checkout link expires at {expires_at}. Prices are locked for that window._")
+
+    return "\n".join(lines)
+
+
+# ── Tool 2: kapruka_track_order ──────────────────────────────────────────────
+
+# Order numbers from Kapruka's payment system look like "VIMP34456CB2" —
+# uppercase alphanum, occasionally with a trailing digit. We accept lowercase
+# too (customers paste from email) and allow dash/underscore defensively.
+_ORDER_NUMBER_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
+
+
+class TrackOrderInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    order_number: str = Field(
+        ...,
+        description=(
+            "Order number from the customer's Kapruka order confirmation email or the "
+            "order complete page on kapruka.com (e.g. 'VIMP34456CB2'). This is NOT the "
+            "same as the order_ref returned by kapruka_create_order — the customer must "
+            "complete payment first; the Kapruka order number is then emailed to them."
+        ),
+        min_length=4,
+        max_length=40,
+    )
+    response_format: str = Field(
+        default="markdown",
+        description="'markdown' (default) or 'json'.",
+    )
+
+    @field_validator("order_number")
+    @classmethod
+    def validate_order_number(cls, v: str) -> str:
+        if not _ORDER_NUMBER_RE.match(v):
+            raise ValueError(
+                "order_number must be 4–40 chars of letters, digits, dash, or underscore"
+            )
+        return v.upper()
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_format(cls, v: str) -> str:
+        if v not in ("markdown", "json"):
+            raise ValueError("response_format must be 'markdown' or 'json'")
+        return v
+
+
+@mcp.tool(
+    name="kapruka_track_order",
+    annotations={
+        "title": "Track Kapruka Order",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        # Response evolves as the order progresses (status changes, new progress
+        # steps appear), so successive calls are not strictly idempotent in shape.
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
+async def kapruka_track_order(params: TrackOrderInput) -> str:
+    """Look up status and delivery progress for a Kapruka order by order number.
+
+    Returns current status (received / confirmed / out-for-delivery / delivered /
+    cancelled), the recipient and delivery details on file, a timestamped progress
+    timeline, the cart contents, and flags for whether a delivery photo or video is
+    available. Use this after a customer has placed and paid for an order and reads
+    back the order number from their confirmation email or the order complete page.
+
+    The order number is NOT the `order_ref` returned by kapruka_create_order
+    (which is the pre-payment checkout reference). Once the customer completes
+    payment in the browser, Kapruka emails them a separate order number — that
+    is what this tool expects.
+
+    Args:
+        params (TrackOrderInput):
+            - order_number (str): Kapruka order number (e.g. 'VIMP34456CB2')
+            - response_format (str): 'markdown' (default) or 'json'
+
+    Returns:
+        str: Order tracking details in the requested format.
+
+        JSON schema:
+        {
+          "order_number": str,
+          "pnref": str,                 # internal payment reference (numeric; not the same as order_number)
+          "status": str,                # received | confirmed | shipped | delivered | cancelled | ...
+          "status_display": str,        # human label
+          "order_date": str,            # human-formatted, Asia/Colombo
+          "delivery_date": str,         # human-formatted
+          "shipped_date": str | null,
+          "amount": str,                # LKR string (e.g. "15500.00")
+          "payment_method": str,
+          "comments": str | null,
+          "recipient": {"name": str, "phone": str, "address": str, "city": str},
+          "greeting_message": str | null,
+          "special_instructions": str | null,
+          "progress": [{"step": str, "timestamp": str}],
+          "live_tracking_available": bool,
+          "has_delivery_video": bool,
+          "has_delivery_photo": bool,
+          "items": [{"product_id": str, "name": str, "quantity": int, "selling_price": float}]
+        }
+
+        Error: "Error: <message>" on failure (e.g. order not found).
+    """
+    try:
+        client = KaprukaClient()
+        data = await client.call(
+            "order_tracking",
+            order_number=params.order_number,
+        )
+    except Exception as e:
+        return handle_api_error(e)
+
+    if params.response_format == "json":
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    # ── Markdown
+    order_no = data.get("order_number", params.order_number)
+    status_display = data.get("status_display") or data.get("status", "Unknown")
+    amount = data.get("amount")
+    payment_method = data.get("payment_method")
+    order_date = data.get("order_date")
+    delivery_date = data.get("delivery_date")
+    shipped_date = data.get("shipped_date")
+    comments = data.get("comments")
+
+    lines: list[str] = [
+        f"## Order `{order_no}` — {status_display}",
+        "",
+    ]
+
+    # Headline facts
+    meta_rows: list[str] = []
+    if amount:
+        # Backend returns amount as a string (e.g. "15500.00"). Try to format
+        # as LKR for readability; fall back to raw string if non-numeric.
+        try:
+            meta_rows.append(f"| Total | LKR {float(amount):,.2f} |")
+        except (TypeError, ValueError):
+            meta_rows.append(f"| Total | {amount} |")
+    if payment_method:
+        meta_rows.append(f"| Payment | {payment_method} |")
+    if order_date:
+        meta_rows.append(f"| Ordered | {order_date} |")
+    if shipped_date:
+        meta_rows.append(f"| Shipped | {shipped_date} |")
+    if delivery_date:
+        meta_rows.append(f"| Delivery date | {delivery_date} |")
+    if meta_rows:
+        lines.append("| | |")
+        lines.append("|---|---|")
+        lines.extend(meta_rows)
+        lines.append("")
+
+    # Recipient
+    recipient = data.get("recipient") or {}
+    if recipient:
+        name = recipient.get("name", "")
+        addr_parts = [recipient.get("address"), recipient.get("city")]
+        addr = ", ".join([p for p in addr_parts if p])
+        phone = recipient.get("phone", "")
+        lines.append("**Delivering to**")
+        if name:
+            lines.append(f"- {name}")
+        if addr:
+            lines.append(f"- {addr}")
+        if phone:
+            lines.append(f"- {phone}")
+        lines.append("")
+
+    # Items
+    items = data.get("items") or []
+    if items:
+        lines.append("**Items**")
+        for it in items:
+            qty = it.get("quantity", 1)
+            name = it.get("name", it.get("product_id", "Item"))
+            price = it.get("selling_price")
+            if price is not None:
+                try:
+                    price_str = f" — LKR {float(price):,.2f}"
+                except (TypeError, ValueError):
+                    price_str = f" — {price}"
+            else:
+                price_str = ""
+            lines.append(f"- {qty} × {name}{price_str}")
+        lines.append("")
+
+    # Special instructions / greeting (only show if present, so happy-path stays tidy)
+    greeting = data.get("greeting_message")
+    if greeting:
+        lines.append(f"**Greeting:** {greeting}")
+    special = data.get("special_instructions")
+    if special:
+        lines.append(f"**Delivery instructions:** {special}")
+    if comments:
+        lines.append(f"**Notes:** {comments}")
+    if greeting or special or comments:
+        lines.append("")
+
+    # Progress timeline
+    progress = data.get("progress") or []
+    if progress:
+        lines.append("**Progress**")
+        for step in progress:
+            label = step.get("step", "")
+            ts = step.get("timestamp", "")
+            if ts:
+                lines.append(f"- {ts} — {label}")
+            else:
+                lines.append(f"- {label}")
+        lines.append("")
+
+    # Extras (only mention when relevant — keep happy path tidy)
+    extras: list[str] = []
+    if data.get("live_tracking_available"):
+        extras.append("live tracking available on the Kapruka order page")
+    if data.get("has_delivery_photo"):
+        extras.append("delivery photo available")
+    if data.get("has_delivery_video"):
+        extras.append("delivery video available")
+    if extras:
+        lines.append("_" + "; ".join(extras) + "._")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+
+================================================
+FILE: src/tools/products.py
+================================================
+"""MCP tools: kapruka_get_product, kapruka_search_products."""
+
+import base64
+import json
+import re
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.api.client import KaprukaClient, handle_api_error
+from src.server import mcp
+
+# ── Shared helpers ────────────────────────────────────────────────────────────
+
+SUPPORTED_CURRENCIES = ["LKR", "USD", "GBP", "AUD", "CAD", "EUR"]
+
+# ── Anti-scrape constraints ──────────────────────────────────────────────────
+# Hard cap on how many cursor-paginated pages a single query can traverse.
+# Anyone wanting to walk further is enumerating the catalog, not searching.
+_MAX_SEARCH_PAGES = 3
+
+# Common English stopwords + low-signal single-letter variants. A query made up
+# entirely of these is treated as a wildcard scrape attempt.
+_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "of", "to", "in", "on", "at", "by", "for", "with", "from", "into",
+    "and", "or", "but", "if", "as", "it", "its", "this", "that", "these", "those",
+    "all", "any", "some", "no", "not", "yes",
+}
+_TOKEN_RE = re.compile(r"[a-zA-Z\u0D80-\u0DFF]+")
+
+
+def _validate_query(q: str) -> str:
+    """Reject low-entropy queries that look like enumeration probes."""
+    q = q.strip()
+    if len(q) < 3:
+        raise ValueError("Query must be at least 3 characters")
+    if not re.search(r"[a-zA-Z0-9\u0D80-\u0DFF]", q):
+        raise ValueError("Query must contain alphanumeric characters")
+    tokens = [t.lower() for t in _TOKEN_RE.findall(q)]
+    if tokens and all(t in _STOPWORDS for t in tokens):
+        raise ValueError("Query too generic — provide more specific search terms")
+    return q
+
+
+def _wrap_cursor(upstream: str | None, page: int) -> str | None:
+    """Wrap upstream cursor with a page counter so we can enforce depth caps."""
+    if not upstream or page >= _MAX_SEARCH_PAGES:
+        return None
+    payload = json.dumps({"u": upstream, "p": page + 1}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+
+
+def _unwrap_cursor(wrapped: str | None) -> tuple[str | None, int]:
+    """Return (upstream_cursor, page_number). Page 1 = first request."""
+    if not wrapped:
+        return None, 1
+    try:
+        padded = wrapped + "=" * (-len(wrapped) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode()).decode())
+        page = max(1, min(int(payload.get("p", 1)), _MAX_SEARCH_PAGES))
+        return payload.get("u"), page
+    except Exception:
+        # Treat malformed cursors as a fresh first-page request rather than erroring.
+        return None, 1
+
+
+def _fmt_price(price: dict | None) -> str:
+    if not price or price.get("amount") is None:
+        return "Price unavailable"
+    amount = price["amount"]
+    currency = price.get("currency", "LKR")
+    if currency == "LKR":
+        return f"LKR {amount:,.0f}"
+    return f"{currency} {amount:,.2f}"
+
+
+def _stock_label(item: dict) -> str:
+    if not item.get("in_stock"):
+        return "Out of stock"
+    level = item.get("stock_level", "")
+    return {"low": "In stock (low)", "medium": "In stock", "high": "In stock (high)"}.get(
+        level, "In stock"
+    )
+
+
+def _is_category_stub(product_id: str) -> bool:
+    """CATSYM products are category landing pages, not real products."""
+    return product_id.upper().startswith("CATSYM")
+
+
+# Matches both single-slash ("Http:/Www.") and normal ("https://www.") URL forms.
+_CATSYM_URL_RE = re.compile(r'https?://?\S+', re.IGNORECASE)
+
+
+def _extract_catsym_url(text: str) -> str | None:
+    """Extract and normalise a kapruka.com URL from a CATSYM summary or description.
+
+    Handles two formats produced by the API:
+    - Single-slash:  'Https:/Www.kapruka.com/Online/Cakes'  (search summary)
+    - Normal:        'https://www.kapruka.com/online/cakes'  (product description)
+    Both are lowercased and returned with proper https://.
+    """
+    m = _CATSYM_URL_RE.search(text)
+    if not m:
+        return None
+    url = m.group(0).lower()
+    # Fix single-slash protocol: "https:/www." → "https://www."
+    url = re.sub(r'^(https?):/([^/])', r'\1://\2', url)
+    return url
+
+
+# ── Tool 1: kapruka_get_product ───────────────────────────────────────────────
+
+
+class GetProductInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    product_id: str = Field(
+        ...,
+        description="Kapruka product ID (e.g. 'cake00ka002034', 'EF_PC_CHOC0V2774P00065')",
+        min_length=3,
+        max_length=80,
+    )
+    currency: str = Field(
+        default="LKR",
+        description=f"Price currency. Supported: {', '.join(SUPPORTED_CURRENCIES)}",
+    )
+    type: Optional[str] = Field(
+        default=None,
+        description="Optional product type hint passed to the API (e.g. 'specialgifts'). Rarely needed.",
+    )
+    response_format: str = Field(
+        default="markdown",
+        description="'markdown' for human-readable output, 'json' for raw structured data.",
+    )
+
+    @field_validator("currency")
+    @classmethod
+    def validate_currency(cls, v: str) -> str:
+        v = v.upper()
+        if v not in SUPPORTED_CURRENCIES:
+            raise ValueError(f"Currency must be one of: {', '.join(SUPPORTED_CURRENCIES)}")
+        return v
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_format(cls, v: str) -> str:
+        if v not in ("markdown", "json"):
+            raise ValueError("response_format must be 'markdown' or 'json'")
+        return v
+
+
+@mcp.tool(
+    name="kapruka_get_product",
+    annotations={
+        "title": "Get Kapruka Product Details",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def kapruka_get_product(params: GetProductInput) -> str:
+    """Fetch full details for a single Kapruka product by its product ID.
+
+    Returns name, description, price (with optional currency conversion), stock status,
+    images, variants, shipping info, and a direct product URL.
+
+    Note: Some IDs starting with 'CATSYM' are category landing pages, not purchasable
+    products — this tool will flag those clearly.
+
+    Args:
+        params (GetProductInput):
+            - product_id (str): Kapruka product ID (e.g. 'cake00ka002034')
+            - currency (str): Price currency — LKR (default), USD, GBP, AUD, CAD, EUR
+            - type (Optional[str]): Optional type hint (e.g. 'specialgifts')
+            - response_format (str): 'markdown' (default) or 'json'
+
+    Returns:
+        str: Product details in the requested format.
+
+        JSON schema:
+        {
+          "id": str,
+          "name": str,
+          "description": str,
+          "summary": str,
+          "price": {"amount": float, "currency": str},
+          "compare_at_price": {"amount": float, "currency": str} | null,
+          "in_stock": bool,
+          "stock_level": str,           # "low" | "medium" | "high"
+          "category": {"id": str, "name": str, "slug": str, "path": str},
+          "variants": [{"id": str, "name": str, "sku": str, "price": {...},
+                        "in_stock": bool, "stock_level": str, "attributes": {...}}],
+          "images": [str],              # list of full-resolution image URLs
+          "attributes": {"type": str, "subtype": str, "weight": str, "vendor": str},
+          "shipping": {"ships_from": str, "ships_internationally": bool, "restricted_countries": [str]},
+          "rating": null,
+          "url": str
+        }
+
+        Error: "Error: <message>" on failure.
+    """
+    if _is_category_stub(params.product_id):
+        # Fetch so we can extract the landing URL from the summary
+        try:
+            client = KaprukaClient()
+            data = await client.call("product", product_id=params.product_id, currency="LKR")
+            landing = _extract_catsym_url(data.get("description", "") or data.get("summary", ""))
+            url = landing or data.get("url", "")
+        except Exception:
+            url = ""
+        msg = f"'{params.product_id}' is a category browse page, not a purchasable product."
+        if url:
+            msg += f" Browse the category here: {url}"
+        msg += " Use kapruka_search_products to find real products in this category."
+        return msg
+
+    try:
+        client = KaprukaClient()
+        data = await client.call(
+            "product",
+            product_id=params.product_id,
+            currency=params.currency,
+            type=params.type,
+        )
+    except Exception as e:
+        return handle_api_error(e)
+
+    if params.response_format == "json":
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    # ── Markdown format
+    lines: list[str] = []
+    lines.append(f"## {data.get('name', 'Unknown Product')}")
+    lines.append(f"**ID**: `{data.get('id')}`")
+    lines.append(f"**Price**: {_fmt_price(data.get('price'))}")
+
+    compare = data.get("compare_at_price")
+    if compare and compare.get("amount"):
+        lines.append(f"**Was**: ~~{_fmt_price(compare)}~~")
+
+    lines.append(f"**Stock**: {_stock_label(data)}")
+
+    cat = data.get("category", {})
+    if cat.get("name"):
+        lines.append(f"**Category**: {cat['name']}")
+
+    attrs = data.get("attributes", {})
+    if attrs.get("vendor"):
+        lines.append(f"**Vendor**: {attrs['vendor']}")
+    if attrs.get("weight"):
+        lines.append(f"**Weight**: {attrs['weight']} lbs")
+
+    shipping = data.get("shipping", {})
+    intl = "Yes" if shipping.get("ships_internationally") else "No"
+    lines.append(f"**International shipping**: {intl}")
+
+    lines.append("")
+    summary = data.get("summary") or data.get("description", "")
+    if summary:
+        lines.append(summary[:400].strip())
+
+    variants = data.get("variants", [])
+    if len(variants) > 1:
+        lines.append("")
+        lines.append("**Variants:**")
+        for v in variants:
+            lines.append(
+                f"- {v.get('name')} — {_fmt_price(v.get('price'))} — {_stock_label(v)}"
+            )
+
+    images = data.get("images", [])
+    if images:
+        lines.append("")
+        lines.append(f"**Image**: {images[0]}")
+
+    url = data.get("url")
+    if url:
+        lines.append("")
+        lines.append(f"[View on Kapruka]({url})")
+
+    return "\n".join(lines)
+
+
+# ── Tool 2: kapruka_search_products ──────────────────────────────────────────
+
+
+class SearchProductsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    q: str = Field(
+        ...,
+        description="Search query (e.g. 'birthday cake', 'roses', 'chocolates for mom'). Min 3 characters, must contain specific terms (not stopwords only).",
+        min_length=3,
+        max_length=200,
+    )
+    category: Optional[str] = Field(
+        default=None,
+        description="Filter by category name (e.g. 'Birthday', 'Cakes', 'Flowers'). Case-insensitive.",
+    )
+    limit: int = Field(
+        default=10,
+        description="Number of results to return (1–50).",
+        ge=1,
+        le=50,
+    )
+    cursor: Optional[str] = Field(
+        default=None,
+        description="Pagination cursor from a previous search response's 'next_cursor' field.",
+    )
+    currency: str = Field(
+        default="LKR",
+        description=f"Price currency. Supported: {', '.join(SUPPORTED_CURRENCIES)}",
+    )
+    min_price: Optional[float] = Field(
+        default=None,
+        description="Minimum price (inclusive), in the requested currency.",
+        ge=0,
+    )
+    max_price: Optional[float] = Field(
+        default=None,
+        description="Maximum price (inclusive), in the requested currency.",
+        ge=0,
+    )
+    in_stock_only: bool = Field(
+        default=False,
+        description="If true, only return products currently in stock.",
+    )
+    sort: str = Field(
+        default="relevance",
+        description=(
+            "Sort order: 'relevance' (default), 'price_asc', 'price_desc', "
+            "'newest', 'bestseller'."
+        ),
+    )
+    include_stubs: bool = Field(
+        default=False,
+        description="If false (default), category landing pages (CATSYM entries, price=0) are filtered out.",
+    )
+    response_format: str = Field(
+        default="markdown",
+        description="'markdown' for human-readable output, 'json' for raw structured data.",
+    )
+
+    @field_validator("sort")
+    @classmethod
+    def validate_sort(cls, v: str) -> str:
+        allowed = {"relevance", "price_asc", "price_desc", "newest", "bestseller"}
+        if v not in allowed:
+            raise ValueError(f"sort must be one of: {', '.join(sorted(allowed))}")
+        return v
+
+    @field_validator("q")
+    @classmethod
+    def validate_q(cls, v: str) -> str:
+        return _validate_query(v)
+
+    @field_validator("currency")
+    @classmethod
+    def validate_currency(cls, v: str) -> str:
+        v = v.upper()
+        if v not in SUPPORTED_CURRENCIES:
+            raise ValueError(f"Currency must be one of: {', '.join(SUPPORTED_CURRENCIES)}")
+        return v
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_format(cls, v: str) -> str:
+        if v not in ("markdown", "json"):
+            raise ValueError("response_format must be 'markdown' or 'json'")
+        return v
+
+
+@mcp.tool(
+    name="kapruka_search_products",
+    annotations={
+        "title": "Search Kapruka Products",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def kapruka_search_products(params: SearchProductsInput) -> str:
+    """Search for products on Kapruka.com by keyword, with optional category filter and pagination.
+
+    Returns a ranked list of matching products with prices, stock status, images, and URLs.
+    Supports cursor-based pagination — pass next_cursor from one response into the next call.
+    Pagination is capped at 3 pages per query to discourage catalog enumeration; for broader
+    discovery, refine the query or filter by category instead.
+
+    Queries must be at least 3 characters and contain specific terms — pure stopword queries
+    (e.g. "the", "a an") are rejected.
+
+    By default, category landing pages (CATSYM entries with price=0) are filtered out so results
+    contain only purchasable products. Set include_stubs=true to include them.
+
+    Args:
+        params (SearchProductsInput):
+            - q (str): Search query (e.g. 'birthday cake', 'roses', 'tea gift'). Min 3 chars.
+            - category (Optional[str]): Category filter (e.g. 'Birthday', 'Flowers')
+            - limit (int): Results per page, 1–50 (default 10)
+            - cursor (Optional[str]): Pagination cursor from previous response
+            - currency (str): LKR (default), USD, GBP, AUD, CAD, EUR
+            - min_price (Optional[float]): Min price (inclusive) in the requested currency
+            - max_price (Optional[float]): Max price (inclusive) in the requested currency
+            - in_stock_only (bool): Restrict to in-stock items (default false)
+            - sort (str): 'relevance' | 'price_asc' | 'price_desc' | 'newest' | 'bestseller'
+            - include_stubs (bool): Include category landing pages (default false)
+            - response_format (str): 'markdown' (default) or 'json'
+
+    Returns:
+        str: Search results in the requested format.
+
+        JSON schema:
+        {
+          "results": [
+            {
+              "id": str,
+              "name": str,
+              "summary": str,
+              "price": {"amount": float | null, "currency": str},
+              "compare_at_price": {"amount": float, "currency": str} | null,
+              "in_stock": bool,
+              "stock_level": str,
+              "image_url": str | null,
+              "category": {"id": str, "name": str, "slug": str},
+              "rating": null,
+              "ships_internationally": bool,
+              "url": str
+            }
+          ],
+          "next_cursor": str | null,    # null after page 3 even if upstream has more
+          "applied_filters": {"q": str, "limit": int, "in_stock_only": bool}
+        }
+
+        Error: "Error: <message>" or "No products found for '<query>'" on failure.
+    """
+    upstream_cursor, page = _unwrap_cursor(params.cursor)
+
+    # CATSYM stubs (price=0 category landing pages) cluster at the top of price-sorted
+    # results upstream. Over-fetch when sort is numeric so post-filter still gives the
+    # caller a full page of real products. Backend team chose to leave stub filtering
+    # to us rather than change the API.
+    upstream_limit = params.limit
+    needs_overfetch = (
+        not params.include_stubs
+        and params.sort in ("price_asc", "price_desc", "bestseller")
+    )
+    if needs_overfetch:
+        upstream_limit = min(params.limit * 3, 50)
+
+    try:
+        client = KaprukaClient()
+        data = await client.call(
+            "products_search",
+            q=params.q,
+            limit=upstream_limit,
+            category=params.category,
+            cursor=upstream_cursor,
+            currency=params.currency,
+            min_price=params.min_price,
+            max_price=params.max_price,
+            in_stock_only="true" if params.in_stock_only else None,
+            sort=params.sort if params.sort != "relevance" else None,
+        )
+    except Exception as e:
+        return handle_api_error(e)
+
+    results: list[dict] = data.get("results", [])
+
+    if not params.include_stubs:
+        results = [r for r in results if not _is_category_stub(r.get("id", ""))]
+
+    # Trim over-fetch back down to what the caller asked for.
+    results = results[: params.limit]
+
+    if not results:
+        suffix = f" in category '{params.category}'" if params.category else ""
+        return f"No products found for '{params.q}'{suffix}."
+
+    next_cursor = _wrap_cursor(data.get("next_cursor"), page)
+
+    if params.response_format == "json":
+        return json.dumps(
+            {
+                "results": results,
+                "next_cursor": next_cursor,
+                "applied_filters": data.get("applied_filters", {}),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    # ── Markdown format
+    cat_label = f" in **{params.category}**" if params.category else ""
+    lines: list[str] = [
+        f"## Kapruka search: \"{params.q}\"{cat_label}",
+        f"Showing {len(results)} results ({params.currency})",
+        "",
+    ]
+
+    for i, r in enumerate(results, 1):
+        rid = r.get("id", "")
+        if _is_category_stub(rid):
+            landing = _extract_catsym_url(r.get("summary", "")) or r.get("url", "")
+            lines.append(f"**{i}. {r.get('name')}** _(browse page)_")
+            if landing:
+                lines.append(f"   [Browse category]({landing})")
+        else:
+            price_str = _fmt_price(r.get("price"))
+            stock_str = _stock_label(r)
+            intl = " · ships internationally" if r.get("ships_internationally") else ""
+            lines.append(f"**{i}. {r.get('name')}**")
+            lines.append(f"   ID: `{rid}` · {price_str} · {stock_str}{intl}")
+            url = r.get("url")
+            if url:
+                lines.append(f"   [View product]({url})")
+        lines.append("")
+
+    if next_cursor:
+        lines.append(f"*More results available. Pass `cursor=\"{next_cursor}\"` for the next page.*")
+
+    return "\n".join(lines)
+
+
+
+================================================
+FILE: tests/__init__.py
+================================================
+[Empty file]
+
+
+================================================
+FILE: tests/test_client.py
+================================================
+"""Unit tests for the Kapruka API client error-handling layer."""
+
+import pytest
+import httpx
+
+from src.api.client import handle_api_error
+
+
+def _http_error(status_code: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "http://example.com")
+    response = httpx.Response(status_code, request=request)
+    return httpx.HTTPStatusError("", request=request, response=response)
+
+
+def test_handle_404():
+    result = handle_api_error(_http_error(404))
+    assert "not found" in result.lower()
+
+
+def test_handle_401():
+    result = handle_api_error(_http_error(401))
+    assert "KAPRUKA_API_KEY" in result
+
+
+def test_handle_429():
+    result = handle_api_error(_http_error(429))
+    assert "rate limit" in result.lower()
+
+
+def test_handle_timeout():
+    result = handle_api_error(httpx.ReadTimeout("timed out"))
+    assert "timed out" in result.lower()
+
+
+def test_handle_connect_error():
+    result = handle_api_error(httpx.ConnectError("refused"))
+    assert "connect" in result.lower()
+
+
