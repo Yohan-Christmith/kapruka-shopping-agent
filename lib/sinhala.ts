@@ -1,0 +1,48 @@
+// UI label strings only — LLM handles conversational Sinhala/Tanglish
+
+export const labels = {
+  en: {
+    askKavya: "Ask Kavya anything…",
+    aiBadge: "Kavya · AI Shopping Assistant",
+    addToCart: "Add to Cart",
+    checkout: "Proceed to Checkout",
+    payNow: "Pay Now on Kapruka",
+    trackOrder: "Track my order",
+    welcome: "What can I help you find today?",
+    deliveryCheck: "Check delivery",
+    giftMessage: "Gift message",
+    senderName: "Your name",
+    recipientName: "Recipient name",
+    recipientPhone: "Recipient phone",
+    address: "Delivery address",
+    city: "City",
+    date: "Delivery date",
+    cart: "Cart",
+    empty: "Your canvas is ready — ask Kavya to find gifts!",
+    fallback: "Need human help?",
+    hotline: "Kapruka Hotline",
+  },
+  si: {
+    askKavya: "කාව්‍යාගෙන් ඕනෑම දෙයක් අසන්න…",
+    aiBadge: "කාව්‍යා · AI සාප්පු සහායක",
+    addToCart: "කරත්තයට එක් කරන්න",
+    checkout: "ගෙවීමට ඉදිරියට",
+    payNow: "Kapruka හරහා ගෙවන්න",
+    trackOrder: "මගේ ඇණවුම ට්‍රැක් කරන්න",
+    welcome: "අද මට ඔබට සොයා දිය හැක්කේ කුමක්ද?",
+    deliveryCheck: "බෙදාහැරීම පරීක්ෂා කරන්න",
+    giftMessage: "තෑගි පණිවිඩය",
+    senderName: "ඔබේ නම",
+    recipientName: "ලබන්නාගේ නම",
+    recipientPhone: "ලබන්නාගේ දුරකථනය",
+    address: "ලිපිනය",
+    city: "නගරය",
+    date: "බෙදාහැරීම් දිනය",
+    cart: "කරත්තය",
+    empty: "ඔබේ කැන්වසය සූදානම් — තෑගි සොයා ගැනීමට කාව්‍යාගෙන් අසන්න!",
+    fallback: "මිනිස් සහාය අවශ්‍යද?",
+    hotline: "Kapruka හොට්ලයින්",
+  },
+} as const;
+
+export type Lang = keyof typeof labels;
